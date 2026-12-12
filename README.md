@@ -2,6 +2,31 @@
 
 **Demo only.** Built for a [programming challenge on Bluesky](https://bsky.app/profile/mightyapollo.bsky.social/post/3n4iosbvkv22j). Tested on localhost, not on a drone. Don’t use it for flight or production telemetry.
 
+## Query a QGroundControl `.tlog` directly in SQLite
+
+On Linux with Python 3.11+, a C99 compiler and SQLite 3.31+ development headers, point the generator at a local [dialect XML with its includes](https://github.com/mavlink/mavlink/tree/master/message_definitions/v1.0):
+
+```sh
+mkdir -p build
+python3 generate_sqlite.py path/to/common.xml -o build/dialect.h
+cc -std=c99 -O2 -fPIC -shared -Ibuild mavlink.c -o build/mavlink.so
+sqlite3 :memory:
+```
+
+```sql
+.load ./build/mavlink
+SELECT system_id, avg(press_abs) AS hpa, min(temperature)/100.0 AS min_c
+FROM mavlink('recording.tlog')
+WHERE message = 'SCALED_PRESSURE'
+GROUP BY system_id;
+```
+
+Each scan reads the file sequentially without importing it. `timestamp_us` is the log's UTC timestamp, not `time_boot_ms`. Other metadata: `system_id`, `component_id`, `packet_seq`, `msg_id`, `message`. Payload columns use XML names and raw units; absent fields are NULL, trimmed bytes zero-filled. Character arrays are text, numeric arrays little-endian blobs, and unsigned integers above SQLite's signed range decimal text. Name collisions with metadata, `path` or rowid aliases get a `field_` prefix, as do names already starting with `field_`.
+
+Input: eight-byte big-endian microseconds followed by one MAVLink 1 or 2 frame per record. Unknown, signed and CRC-invalid frames are skipped. Broken framing or truncation stops the query. Use only with trusted SQL: the extension opens local paths.
+
+## UDP demo
+
 Send and receive unsigned MAVLink 2 `SCALED_PRESSURE` over UDP with just the Python standard library.
 
 ```sh
@@ -58,6 +83,6 @@ for (size_t i = 0; i < length; ++i) {
 
 Keep state across chunks of a continuous stream, but start fresh per QGC datagram to isolate truncation. `m2_feed` frames candidates; the decoder checks ID and CRC. Transport and sequence tracking are caller-owned. Use IEEE 754 floats and doubles.
 
-Tests (Python 3.11+ and a C99 compiler): `python3 -m unittest`.
+Tests: `python3 -m unittest` (Linux, Python 3.11+ with SQLite extension loading, SQLite development headers and a C99 compiler).
 
 Run `python3 verify_common.py` to check all 235 common-dialect messages against the official C library. It uses Git to fetch pinned XML and C headers into a temporary directory, then compiles and runs a comparison of decoded fields and exact frame bytes for two payloads per message.

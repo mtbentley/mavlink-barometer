@@ -194,8 +194,7 @@ def codec(message, name, number):
         *unpack, '    return true;', '}', ''])
 
 
-def generate(path, selected):
-    blocks = [PREAMBLE]
+def definitions(path, selected):
     ids, names = set(), set()
     for msg in messages(path, set()):
         name = identifier(msg.attrib['name'])
@@ -206,10 +205,15 @@ def generate(path, selected):
             raise ValueError(f'invalid or conflicting message: {number} {name}')
         ids.add(number)
         names.add(name.lower())
-        blocks.append(codec(msg, name, number))
+        yield msg, name, number
     missing = sorted(n for n in selected if n.lower() not in names)
     if missing or not ids:
         raise ValueError('no definitions for ' + (', '.join(missing) or str(path)))
+
+
+def generate(path, selected):
+    blocks = [PREAMBLE]
+    blocks.extend(codec(*item) for item in definitions(path, selected))
     return '\n'.join([*blocks, '#endif\n'])
 
 
