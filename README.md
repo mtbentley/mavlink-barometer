@@ -2,6 +2,21 @@
 
 **Demo only.** Built for a [programming challenge on Bluesky](https://bsky.app/profile/mightyapollo.bsky.social/post/3n4iosbvkv22j). Tested on localhost, not on a drone. Don’t use it for flight or production telemetry.
 
+## NXP FRDM-K64F (bare metal, emulated)
+
+The Cortex-M4F firmware bridges serial samples to MAVLink 2 on UART0. No vendor SDK, OS, libc or external startup code. Build with Python 3, Clang, LLD and `llvm-objcopy`. The test needs Renode (tested with 1.17.1; downloads an SVD on first run) and `pymavlink` on the host only.
+
+```sh
+sh k64/build.sh path/to/common.xml
+python3 verify_k64.py
+```
+
+Send one line per second at nominal 115200 8N1, e.g. `101325 -432` followed by CR or LF (integer Pa and signed centidegrees Celsius). Wait for both binary replies before sending more: `HEARTBEAT` and `SCALED_PRESSURE` from 42:191. This is a polled serial input, not an onboard sensor driver.
+
+Hardware references: [K64P144M120SF5RM rev 2](https://www.pjrc.com/teensy/K64P144M120SF5RM.pdf), p. 250 (pins), §§12.2.11–12, 24.7, 25.5.1, 29.3.1 and 52.4.3 (gates, watchdog, reset clock, flash configuration, baud). The [board guide §11](https://media.distrelec.com/Web/Downloads/_t/ds/FRDM-K64F_eng_tds.pdf) calls the OpenSDA pins UART1; the MCU pin table maps PTB16/17 ALT3 to **UART0**. The firmware follows the pin table and sets the receive watermark to 1 explicitly (RM p. 1534; Renode starts at 0).
+
+Renode runs the ELF with SysTick set to the assumed reset clock, not the model's 120 MHz default. It checks UART data, timing and malformed input recovery, not physical routing, clock accuracy, watchdog, flash programming or real-time UART overruns. No physical board tested.
+
 ## Raspberry Pi sender (64-bit Linux, no libc)
 
 For the [vehicle-side challenge](https://bsky.app/profile/mightyapollo.bsky.social/post/3n4iywt5qtk2j). Build on Linux with Python 3, Clang, LLD and a local MAVLink XML checkout. Keep `common.xml`, `standard.xml` and `minimal.xml` together. Copy only `build/pi-sender` to the Pi.
