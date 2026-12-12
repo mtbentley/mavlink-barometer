@@ -16,7 +16,32 @@ The Pi reads `in_pressure_input` (kPa) and `in_temp_input` (millidegrees Celsius
 
 The wire carries a message ID, not a schema. At build time the generator sorts base fields by descending element width (preserving ties) and derives `CRC_EXTRA` from the message name and ordered base field types, names and array lengths. Extensions stay in declaration order and don't change `CRC_EXTRA`. Their transmitted bytes still count toward the packet CRC. `test_wire_compatibility_across_dialects` demonstrates both cases with compiled encoders.
 
-The executable uses Linux syscalls, not bare metal. To test on another Linux host with `qemu-aarch64` and the QGC prerequisites below, run `python3 verify_qgc.py build/pi-sender`. It feeds synthetic IIO files to the ARM binary and checks QGC's forwarded output.
+### Other message types
+
+Use `-` instead of the IIO directory to send one unsigned MAVLink 2 packet per input line. The same no-libc executable handles every message in the build dialect. For custom messages use an XML dialect that includes `common.xml`. To limit the stdin catalog, append the desired message names to the build command.
+
+```sh
+printf '%s\n' 'NAMED_VALUE_FLOAT time_boot_ms=1000 name="humidity" value=48.5' \
+  'SCALED_PRESSURE time_boot_ms=1000 temperature=2150 press_abs=1013.25' \
+  | ./pi-sender 127.0.0.1 42 -
+```
+
+Use case-sensitive XML names, space-separated `field=value` assignments, raw XML units, decimal numbers without exponents, comma-separated fixed-length numeric arrays, and double-quoted character fields (no escapes). Omitted fields are zero; the heartbeat version byte is automatic. Invalid input stops the sender. Lines are limited to 8191 bytes. The producer controls timing and heartbeats in this mode. This is an encoder, not a command executor or acknowledgement service.
+
+### Integration tests
+
+Linux host, Python 3.11+, Git, C compiler, `ip`, and `unshare` with unprivileged user/network namespaces. Use an executable `TMPDIR` and build tree. The sender itself needs none of the host test tools.
+
+- `python3 verify_stream.py` uses `qemu-aarch64` and pinned MAVLink XML/C sources to compare the ARM sender's output for every common message. It also checks a custom dialect and invalid records.
+- `python3 verify_qgc.py build/pi-sender --inspector build/inspector.png` uses synthetic IIO files with `qemu-aarch64` and checks both forwarding and rendered field values. The optional Inspector check targets QGC 4.4.5's English interface under Xvfb and needs xdotool, ImageMagick 7 and Tesseract.
+- For a full Linux guest, run the commands below. The first build downloads a pinned Linux kernel and Alpine BusyBox and needs curl, GNU tar, xz, GNU make, LLVM, Clang, LLD, flex, bison, bc and `fdtput`. The test needs GNU cpio and `qemu-system-aarch64` with `raspi3b`, `dps310`, `usb-net` and user networking.
+
+```sh
+JOBS=8 sh integration/build_guest.sh
+python3 verify_linux.py --wire
+```
+
+The guest reads the emulated DPS310 through the upstream Linux IIO driver. Test init unbinds the driver, checks the sender exits, rebinds and restarts it. Recovery is supervised, not automatic in the sender. The test checks 130 more samples (260 packets, including sequence rollover) in accelerated guest time. Optional `--wire` needs tshark with Lua, `pymavlink` for its dissector, and Git for the official C library. It wraps the received UDP payloads in a USER0 pcap for comparison, not a capture of IP headers. The C and Python decoders also reject a deliberately damaged CRC.
 
 ## Python UDP demo
 
