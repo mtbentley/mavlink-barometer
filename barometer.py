@@ -4,19 +4,68 @@ Each UDP datagram must contain complete frames. Invalid samples are skipped.
 """
 import argparse
 import socket
+import struct
 import sys
 
-from pymavlink.dialects.v20 import common
+# common.xml: SCALED_PRESSURE (29), excluding the optional second temperature.
+PRESSURE = struct.Struct('<Iffh')
+CRC_EXTRA = 115
+ONBOARD_COMPUTER = 191
 
 
-class UdpWriter:
-    def __init__(self, sock):
-        self.write = sock.send
+def checksum(body):
+    # CRC-16/MCRF4XX over header (without magic), payload and CRC_EXTRA.
+    crc = 0xffff
+    for byte in body + bytes([CRC_EXTRA]):
+        x = (crc ^ byte) & 0xff
+        x ^= (x << 4) & 0xff
+        crc = (crc >> 8) ^ (x << 8) ^ (x << 3) ^ (x >> 4)
+    return struct.pack('<H', crc)
+
+
+def encode(sequence, system_id, timestamp, absolute, differential, temperature):
+    payload = PRESSURE.pack(timestamp, absolute, differential, temperature)
+    # MAVLink 2 trims trailing zeros but always retains the first byte.
+    payload = payload.rstrip(b'\0') or b'\0'
+    body = bytes((len(payload), 0, 0, sequence, system_id, ONBOARD_COMPUTER,
+                  29, 0, 0)) + payload
+    return b'\xfd' + body + checksum(body)
+
+
+def samples(datagram):
+    offset = 0
+    while offset + 8 <= len(datagram):
+        start = offset
+        magic, size = datagram[start:start + 2]
+        if magic == 0xfd:
+            if start + 10 > len(datagram):
+                return
+            flags = datagram[start + 2]
+            system, component = datagram[start + 5:start + 7]
+            message = int.from_bytes(datagram[start + 7:start + 10], 'little')
+            payload = start + 10
+        elif magic == 0xfe:  # MAVLink 1 has a shorter header and no flags.
+            flags = 0
+            system, component, message = datagram[start + 3:start + 6]
+            payload = start + 6
+        else:
+            offset += 1
+            continue
+
+        end = payload + size
+        offset = end + 2 + (13 if flags & 1 else 0)
+        if offset > len(datagram):
+            return
+        if flags or message != 29 or not size:
+            continue
+        if checksum(datagram[start + 1:end]) != datagram[end:offset]:
+            continue
+        data = datagram[payload:min(end, payload + PRESSURE.size)]
+        yield system, component, *PRESSURE.unpack(data.ljust(PRESSURE.size, b'\0'))
 
 
 def publish(sock, system_id):
-    mav = common.MAVLink(UdpWriter(sock), srcSystem=system_id,
-                         srcComponent=common.MAV_COMP_ID_ONBOARD_COMPUTER)
+    sequence = 0
     for number, line in enumerate(sys.stdin, 1):
         fields = line.split()
         if not fields:
@@ -35,23 +84,15 @@ def publish(sock, system_id):
         except ValueError as error:
             print(f'Skipping line {number}: {error}', file=sys.stderr)
             continue
-        mav.scaled_pressure_send(timestamp, *pressures, round(celsius * 100))
+        sock.send(encode(sequence, system_id, timestamp, *pressures, round(celsius * 100)))
+        sequence = (sequence + 1) & 0xff
 
 
 def listen(sock):
-    decoder = common.MAVLink(None)
-    decoder.robust_parsing = True
     while True:
-        # Never complete a truncated frame with bytes from the next datagram.
-        if decoder.buf_len():
-            decoder = common.MAVLink(None)
-            decoder.robust_parsing = True
-        for msg in decoder.parse_buffer(sock.recv(65535)) or ():
-            if msg.get_type() == 'SCALED_PRESSURE':
-                print(f'{msg.get_srcSystem()}:{msg.get_srcComponent()} '
-                      f'{msg.time_boot_ms} ms  abs={msg.press_abs:.2f} hPa  '
-                      f'diff={msg.press_diff:.2f} hPa  temp={msg.temperature / 100:.2f} C',
-                      flush=True)
+        for system, component, ms, absolute, differential, temp in samples(sock.recv(65535)):
+            print(f'{system}:{component} {ms} ms  abs={absolute:.2f} hPa  '
+                  f'diff={differential:.2f} hPa  temp={temp / 100:.2f} C', flush=True)
 
 
 def main():

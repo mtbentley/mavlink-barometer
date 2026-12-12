@@ -25,10 +25,20 @@ class TelemetryTests(unittest.TestCase):
                               'bad row\n4 1000 0 nan\n5 inf 0 0\n-1 1000 0 0\n6 1000 0 327.67\n')
         self.assertEqual([line.split(':')[0] for line in errors.splitlines()],
                          [f'Skipping line {i}' for i in range(4, 10)])
-        decoder = barometer.common.MAVLink(None)
         for timestamp, temperature in [(1, -32768), (6, 32767)]:
-            msg = decoder.decode(bytearray(self.receiver.recv(512)))
-            self.assertEqual((msg.time_boot_ms, msg.temperature), (timestamp, temperature))
+            self.assertEqual(list(barometer.samples(self.receiver.recv(512))),
+                             [(1, 191, timestamp, 1000, 0, temperature)])
+
+    def test_reference_frames(self):
+        # Independent common-dialect vectors, including zero truncation and extension.
+        frame = bytes.fromhex('fd0e00000001bf1d0000e803000000507d4400000000660802cf')
+        zero = bytes.fromhex('fd0100000001bf1d000000bc4c')
+        extended = bytes.fromhex('fd0f00000001bf1d00000100000000000040000040400400051ac1')
+        self.assertEqual(barometer.encode(0, 1, 1000, 1013.25, 0, 2150), frame)
+        self.assertEqual(barometer.encode(0, 1, 0, 0, 0, 0), zero)
+        corrupt = frame[:-1] + b'\0'
+        self.assertEqual(list(barometer.samples(corrupt + zero + extended)),
+                         [(1, 191, 0, 0, 0, 0), (1, 191, 1, 2, 3, 4)])
 
     def test_truncated_datagram_does_not_swallow_next_frame(self):
         self.publish('1000 1013.25 0 21.5\n1100 999.5 -0.25 -4.32\n')
