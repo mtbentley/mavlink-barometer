@@ -2,6 +2,24 @@
 
 **Demo only.** Built for a [programming challenge on Bluesky](https://bsky.app/profile/mightyapollo.bsky.social/post/3n4iosbvkv22j). Tested on localhost, not on a drone. Don’t use it for flight or production telemetry.
 
+## Raspberry Pi sender (64-bit Linux, no libc)
+
+For the [vehicle-side challenge](https://bsky.app/profile/mightyapollo.bsky.social/post/3n4iywt5qtk2j). Build on Linux with Python 3, Clang, LLD and a local MAVLink XML checkout. Keep `common.xml`, `standard.xml` and `minimal.xml` together. Copy only `build/pi-sender` to the Pi.
+
+```sh
+sh build_pi.sh path/to/common.xml
+# On the Pi: substitute the ground station IPv4 address, vehicle system ID and IIO device.
+./pi-sender 192.0.2.10 42 /sys/bus/iio/devices/iio:device0
+```
+
+The Pi reads `in_pressure_input` (kPa) and `in_temp_input` (millidegrees Celsius) once per second. Both processed [Linux IIO attributes](https://docs.kernel.org/ABI/testing/sysfs-bus-iio.html) must be readable. Invalid readings stop the sender. It sends an unsigned MAVLink 2 companion heartbeat and `SCALED_PRESSURE` (hPa, centidegrees, differential set to zero) to UDP 14550. Timestamps use Pi boot time. Component 191 must be free on that system. This is not an autopilot; it doesn't make QGC discover a standalone vehicle.
+
+The wire carries a message ID, not a schema. At build time the generator sorts base fields by descending element width (preserving ties) and derives `CRC_EXTRA` from the message name and ordered base field types, names and array lengths. Extensions stay in declaration order and don't change `CRC_EXTRA`. Their transmitted bytes still count toward the packet CRC. `test_wire_compatibility_across_dialects` demonstrates both cases with compiled encoders.
+
+The executable uses Linux syscalls, not bare metal. To test on another Linux host with `qemu-aarch64` and the QGC prerequisites below, run `python3 verify_qgc.py build/pi-sender`. It feeds synthetic IIO files to the ARM binary and checks QGC's forwarded output.
+
+## Python UDP demo
+
 Send and receive unsigned MAVLink 2 `SCALED_PRESSURE` over UDP with just the Python standard library.
 
 ```sh

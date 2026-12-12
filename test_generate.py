@@ -30,6 +30,7 @@ CUSTOM = '''<mavlink><include>base.xml</include><messages>
 PROGRAM = '''
 #include "sensors.h"
 #include <assert.h>
+#include <string.h>
 int main(void) {
     uint8_t frame[267];
     const uint8_t reference[] = {
@@ -90,6 +91,35 @@ class GeneratorTests(unittest.TestCase):
         subprocess.run([os.environ.get('CC', 'cc'), '-std=c99', '-Wall', '-Wextra',
                         '-Werror', '-pedantic', 'check.c', '-o', 'check'], cwd=self.root, check=True)
         subprocess.run([self.root / 'check'], check=True)
+
+    def test_wire_compatibility_across_dialects(self):
+        # Same numeric values and ID. Only the XML definition changes.
+        source = '''
+#include "sensors.h"
+#include <stdio.h>
+int main(void) {
+    uint8_t frame[267];
+    m2_scaled_pressure p = {.f_time_boot_ms = 1000, .f_temperature = 2150};
+    size_t n = m2_scaled_pressure_encode(frame, sizeof frame, 0, 1, 191, &p);
+    return !n || fwrite(frame, 1, n, stdout) != n;
+}
+'''
+        (self.root / 'encode.c').write_text(source)
+
+        def encode(xml):
+            path = self.root / 'base.xml'
+            path.write_text(xml)
+            (self.root / 'sensors.h').write_text(generate(path, set()))
+            subprocess.run([os.environ.get('CC', 'cc'), '-std=c99', 'encode.c', '-o', 'encode'],
+                           cwd=self.root, check=True)
+            return subprocess.check_output([self.root / 'encode'])
+
+        original = encode(PRESSURE)
+        renamed = encode(PRESSURE.replace('press_abs', 'ambient_pressure'))
+        self.assertEqual(original[:-2], renamed[:-2])
+        self.assertNotEqual(original[-2:], renamed[-2:])
+        extended = PRESSURE.replace('</message>', '<field type="uint32_t" name="extra"/></message>')
+        self.assertEqual(encode(extended), original)
 
     def test_unknown_message_and_oversized_payload(self):
         with self.assertRaisesRegex(ValueError, 'MISSING'):

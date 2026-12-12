@@ -46,6 +46,29 @@ def running(command, **kwargs):
                 process.kill()
 
 
+def check_pi(executable, listener):
+    # The process reads the same two attributes as on a Pi with an IIO driver.
+    Path('in_pressure_input').write_text('101.325000\n')
+    Path('in_temp_input').write_text('-4320\n')
+    with running(['qemu-aarch64', executable, INPUT[0], '42', '.']) as pi:
+        deadline = time.monotonic() + 25
+        while time.monotonic() < deadline:
+            if pi.poll() is not None:
+                raise RuntimeError(f'Pi sender exited with {pi.returncode}')
+            if select.select([listener.stderr], [], [], 0.5)[0]:
+                if listener.stderr.readline().strip() == b'42:191 HEARTBEAT':
+                    break
+        else:
+            raise TimeoutError('No Pi heartbeat forwarded by QGC')
+        if not select.select([listener.stdout], [], [], 3)[0]:
+            raise TimeoutError('Missing Pi pressure sample')
+        output = listener.stdout.readline().decode().strip()
+        if not (output.startswith('42:191 ') and
+                output.endswith(' ms  abs=1013.25 hPa  diff=0.00 hPa  temp=-4.32 C')):
+            raise AssertionError(output)
+        print('AArch64 via QGC:', output, flush=True)
+
+
 def run_isolated():
     sp.run(['ip', 'link', 'set', 'lo', 'up'], check=True)
     root = Path.cwd()
@@ -67,8 +90,12 @@ def run_isolated():
             raise TimeoutError('Xvfb did not start')
         env['DISPLAY'] = ':' + str(int(display.stdout.readline()))
         qgc = stack.enter_context(running(['QGroundControl'], env=env, stdout=log, stderr=log))
-        sender = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
         command = [sys.executable, HERE / 'barometer.py', 'qgc', OUTPUT[0]]
+        if len(sys.argv) == 2:
+            with running(command, bufsize=0, stdout=sp.PIPE, stderr=sp.PIPE) as listener:
+                check_pi(sys.argv[1], listener)
+            return
+        sender = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
         with running(command, bufsize=0, stdout=sp.PIPE, stderr=sp.PIPE) as listener:
             deadline = time.monotonic() + 25
             while time.monotonic() < deadline:
@@ -112,15 +139,19 @@ def run_isolated():
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        xml = fetch(root, 'mavlink', XML_REV) / 'message_definitions/v1.0/common.xml'
-        names = {'SCALED_PRESSURE', 'SCALED_PRESSURE2', 'SCALED_PRESSURE3', 'HIGHRES_IMU'}
-        (root / 'generated.h').write_text(generate(xml, names))
-        sp.run([os.environ.get('CC', 'cc'), '-std=c99', '-I', root, HERE / 'verify_qgc.c',
-                '-o', 'decode'], cwd=root, check=True)
+        if len(sys.argv) > 2:
+            raise SystemExit('usage: verify_qgc.py [pi-sender]')
+        sender = [Path(sys.argv[1]).resolve(strict=True)] if len(sys.argv) == 2 else []
+        if not sender:
+            xml = fetch(root, 'mavlink', XML_REV) / 'message_definitions/v1.0/common.xml'
+            names = {'SCALED_PRESSURE', 'SCALED_PRESSURE2', 'SCALED_PRESSURE3', 'HIGHRES_IMU'}
+            (root / 'generated.h').write_text(generate(xml, names))
+            sp.run([os.environ.get('CC', 'cc'), '-std=c99', '-I', root, HERE / 'verify_qgc.c',
+                    '-o', 'decode'], cwd=root, check=True)
         # Fetch and compile before entering a fresh loopback-only network namespace.
         try:
             sp.run(['unshare', '--map-current-user', '--net', '--keep-caps', sys.executable,
-                    '-c', 'from verify_qgc import run_isolated; run_isolated()'],
+                    '-c', 'from verify_qgc import run_isolated; run_isolated()', *sender],
                    cwd=root, env=dict(os.environ, PYTHONPATH=str(HERE)), check=True)
         except sp.CalledProcessError:
             log = root / 'qgc.log'

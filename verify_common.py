@@ -69,6 +69,7 @@ def main():
         with (root / 'verify.c').open('w') as out:
             print('''#include <assert.h>
 #include <stddef.h>
+#include <string.h>
 #include "generated.h"
 #include <common/mavlink.h>
 #define CHECK_FIELD(field) assert(sizeof decoded.f_##field == sizeof reference.field && \\
