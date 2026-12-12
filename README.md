@@ -39,3 +39,5 @@ int main(void) {
 Pass sequence, system ID and component ID in that order. Encode returns the byte count or zero for insufficient capacity. Decode takes one complete unsigned MAVLink 2 frame. Use one generated header per program on systems with IEEE 754 floats and doubles. Transport and sequence tracking are up to the caller.
 
 Tests (Python 3.11+ and a C99 compiler): `python3 -m unittest`.
+
+Run `python3 verify_common.py` to check all 235 common-dialect messages against the official C library. It uses Git to fetch pinned XML and C headers into a temporary directory, then compiles and runs a comparison of decoded fields and exact frame bytes for two payloads per message.
