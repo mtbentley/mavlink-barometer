@@ -32,7 +32,7 @@ Use case-sensitive XML names, space-separated `field=value` assignments, raw XML
 
 Linux host, Python 3.11+, Git, C compiler, `ip`, and `unshare` with unprivileged user/network namespaces. Use an executable `TMPDIR` and build tree. The sender itself needs none of the host test tools.
 
-- `python3 verify_stream.py` uses `qemu-aarch64` and pinned MAVLink XML/C sources to compare the ARM sender's output for every common message. It also checks a custom dialect and invalid records.
+- `python3 verify_stream.py` uses `qemu-aarch64` and pinned MAVLink XML/C sources to compare the ARM sender's output for every common message. It tests invalid records and uses `pymavlink` to check a custom message against matching and incompatible base definitions. Stock QGC is not tested with the custom dialect.
 - `python3 verify_qgc.py build/pi-sender --inspector build/inspector.png` uses synthetic IIO files with `qemu-aarch64` and checks both forwarding and rendered field values. The optional Inspector check targets QGC 4.4.5's English interface under Xvfb and needs xdotool, ImageMagick 7 and Tesseract.
 - For a full Linux guest, run the commands below. The first build downloads a pinned Linux kernel and Alpine BusyBox and needs curl, GNU tar, xz, GNU make, LLVM, Clang, LLD, flex, bison, bc and `fdtput`. The test needs GNU cpio and `qemu-system-aarch64` with `raspi3b`, `dps310`, `usb-net` and user networking.
 

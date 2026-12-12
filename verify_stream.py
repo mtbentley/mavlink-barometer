@@ -74,6 +74,45 @@ int main(void) {
     (root / 'expected').write_text('\n'.join(expected))
 
 
+RECORD = (b'ENV_SAMPLE label="lab A" values=1.5,-2.25 '
+          b'delta=-9223372036854775808 stamp=18446744073709551615')
+
+
+def receivers(root):
+    # Build two independent parsers from XML, not from our generator's metadata.
+    import importlib.util
+    from pymavlink.generator import mavgen
+
+    definition = CUSTOM.replace('<include>common.xml</include>', '')
+    for name, xml in [('matching', definition),
+                      ('incompatible', definition.replace('name="stamp"', 'name="epoch"'))]:
+        source = root / f'{name}.xml'
+        source.write_text(xml)
+        path = root / f'{name}.py'
+        opts = mavgen.Opts(str(path), wire_protocol='2.0', language='Python3', validate=False)
+        if not mavgen.mavgen(opts, [str(source)]):
+            raise RuntimeError('mavgen failed')
+        spec = importlib.util.spec_from_file_location(name, path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        yield module
+
+
+def check_custom(frame, parsers):
+    matching, incompatible = parsers
+    msg = matching.MAVLink(None).decode(bytearray(frame))
+    if (msg.get_type(), msg.stamp, msg.delta, list(msg.values), msg.label) != (
+            'ENV_SAMPLE', 2**64 - 1, -2**63, [1.5, -2.25], 'lab A'):
+        raise AssertionError(msg)
+    try:
+        incompatible.MAVLink(None).decode(bytearray(frame))
+    except incompatible.MAVError as err:
+        if 'CRC' not in str(err):
+            raise
+    else:
+        raise AssertionError('incompatible base field accepted')
+
+
 def exercise(root):
     sp.run(['ip', 'link', 'set', 'lo', 'up'], check=True)
     command = ['qemu-aarch64', root / 'pi-sender', '127.0.0.1', '42', '-']
@@ -89,15 +128,12 @@ def exercise(root):
                 if actual != wire:
                     raise AssertionError((line.split()[0], actual, wire))
             # Push a final unterminated record past the sender's read buffer.
-            sender.stdin.write('ENV_SAMPLE' + ' ' * 1200 + 'label="lab A" values=1.5,-2.25 '
-                               'delta=-9223372036854775808 stamp=18446744073709551615')
+            sender.stdin.write(RECORD.decode().replace(' ', ' ' * 1200, 1))
             sender.stdin.close()
             if sender.wait(timeout=2) != 0:
                 raise AssertionError('custom input failed')
             frame = udp.recv(512)
-            if frame[7:-2] != bytes.fromhex('030201 ffffffffffffffff 0000000000000080 '
-                                           '000000000000f83f 00000000000002c0') + b'lab A':
-                raise AssertionError(frame.hex())
+            (root / 'custom.frame').write_bytes(frame)
         for bad in ['UNKNOWN', 'PING bogus=1', 'PING seq=1 seq=2', 'PING seq=-1',
                     'PING seq=4294967296', 'ENV_SAMPLE stamp=18446744073709551616',
                     'ENV_SAMPLE values=1', 'ENV_SAMPLE label="0123456789x"', 'X' * 8192]:
@@ -109,7 +145,7 @@ def exercise(root):
             raise AssertionError(f'invalid record transmitted: {udp.recv(512).hex()}')
         except BlockingIOError:
             pass
-    print('All 235 ARM-encoded frames matched official C; custom dialect and invalid inputs passed.')
+    print('All 235 ARM-encoded frames matched official C; invalid inputs rejected.')
 
 
 def main():
@@ -124,6 +160,9 @@ def main():
         sp.run(['unshare', '--map-current-user', '--net', '--keep-caps', sys.executable, '-c',
                 'from verify_stream import exercise, Path; import sys; exercise(Path(sys.argv[1]))',
                 root], cwd=HERE, check=True)
+        parsers = tuple(receivers(root))
+        check_custom((root / 'custom.frame').read_bytes(), parsers)
+        print('Custom message decoded by matching pymavlink; incompatible definition rejected by CRC.')
 
 
 if __name__ == '__main__':
