@@ -1,5 +1,7 @@
 # MAVLink barometer
 
+**Demo only.** Built for a [programming challenge on Bluesky](https://bsky.app/profile/mightyapollo.bsky.social/post/3n4iosbvkv22j). Tested on localhost, not on a drone. Don’t use it for flight or production telemetry.
+
 Send and receive unsigned MAVLink 2 `SCALED_PRESSURE` over UDP with just the Python standard library.
 
 ```sh
