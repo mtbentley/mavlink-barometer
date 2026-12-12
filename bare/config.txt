@@ -1,0 +1,7 @@
+arm_64bit=1
+kernel=kernel8.img
+enable_uart=1
+init_uart_clock=48000000
+core_freq=250
+core_freq_min=250
+dtoverlay=disable-bt

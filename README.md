@@ -1,6 +1,24 @@
 # MAVLink barometer
 
-**Demo only.** Built for a [programming challenge on Bluesky](https://bsky.app/profile/mightyapollo.bsky.social/post/3n4iosbvkv22j). Tested on localhost, not on a drone. Don’t use it for flight or production telemetry.
+**Demo only.** Built for a [programming challenge on Bluesky](https://bsky.app/profile/mightyapollo.bsky.social/post/3n4iosbvkv22j). Tested in emulation and on localhost, not on a drone. Don’t use it for flight or production telemetry.
+
+## Bare-metal Pi 3B sender
+
+This variant boots an AArch64 image without Linux, libc, or a network stack. It reads a DPS310 over I²C and sends binary MAVLink 2 over the PL011 UART, **not UDP**. The Linux sender below is unchanged.
+
+```sh
+# Python 3, Clang, LLD and llvm-objcopy; keep XML includes next to common.xml.
+sh build_bare.sh path/to/common.xml
+python3 verify_bare.py
+```
+
+The test needs `qemu-system-aarch64` with `raspi3b` and `dps310`. It boots the raw image twice, checks calibrated readings on serial and verifies that disconnecting the sensor suppresses readings. No physical Pi has been tested.
+
+- Use a spare FAT boot partition with Pi 3 boot firmware (`bootcode.bin`, `start.elf`, `fixup.dat`, the 3B DTB and `overlays/disable-bt.dtbo`). Copy `bare/config.txt` and `build/bare/kernel8.img` to its root. The configuration sets the clocks used by the I²C and UART divisors.
+- With power off, connect a 3.3 V DPS310 breakout at address `0x77` to SDA1/GPIO2 (pin 3) and SCL1/GPIO3 (pin 5), 3.3 V (pin 1) and ground (pin 6). Use 3.3 V logic only.
+- Connect GPIO14/TXD0 (pin 8) to a 3.3 V USB-UART adapter's RX and join grounds. Leave the adapter power pin disconnected. Read at 115200 baud, 8N1. No console text is mixed into the stream.
+
+System ID defaults to 42 (`SYSTEM_ID=7 sh build_bare.sh ...` to change); component 191. The sender emits a companion heartbeat each second, plus `SCALED_PRESSURE` when a calibrated sample is available. `time_boot_ms` counts from firmware startup. This is not a flight controller.
 
 ## Raspberry Pi sender (64-bit Linux, no libc)
 
