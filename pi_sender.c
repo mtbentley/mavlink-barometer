@@ -1,6 +1,6 @@
 /* Little-endian AArch64 Linux. Only compiler-provided types and Linux syscalls.
  */
-#include "pi_messages.h"
+#include "pi_stream.h"
 
 #if !defined(__aarch64__) || !defined(__linux__) || defined(__AARCH64EB__)
 #error Target 64-bit little-endian Raspberry Pi OS
@@ -76,6 +76,44 @@ static bool octet(const char **text, uint8_t *out, char delimiter) {
   return true;
 }
 
+static bool send_frame(long sock, const struct address *dest,
+                       const uint8_t *frame, size_t n) {
+  return n && syscall6(SENDTO, sock, (long)frame, n, 0, (long)dest,
+                       sizeof *dest) == (long)n;
+}
+
+static int stream(long sock, const struct address *dest, uint8_t system) {
+  char chunk[1024], line[8192];
+  uint8_t frame[267], seq = 0;
+  size_t used = 0;
+  for (;;) {
+    long n = call(READ, 0, (long)chunk, sizeof chunk);
+    if (n < 0)
+      FAIL("stdin read failed");
+    for (long i = 0; i < n || (!n && used); i++) {
+      char ch = n ? chunk[i] : '\n';
+      if (ch == '\n') {
+        if (!used)
+          continue;
+        line[used] = 0;
+        size_t len = encode_line(line, frame, seq, system, COMPONENT);
+        if (!len)
+          FAIL("invalid MAVLink record");
+        if (!send_frame(sock, dest, frame, len))
+          FAIL("UDP send failed");
+        ++seq;
+        used = 0;
+      } else {
+        if (!ch || used == sizeof line - 1)
+          FAIL("binary or oversized input");
+        line[used++] = ch;
+      }
+    }
+    if (!n)
+      return 0;
+  }
+}
+
 // IIO processed attributes are decimal ASCII, not raw ADC counts.
 static bool sample(long directory, const char *name, double *result) {
   long fd = call(OPENAT, directory, (long)name, 0);
@@ -88,30 +126,14 @@ static bool sample(long directory, const char *name, double *result) {
     return false;
   if (data[n - 1] == '\n')
     --n;
-  bool negative = data[0] == '-';
-  long i = negative;
-  if (i >= n || data[i] < '0' || data[i] > '9')
-    return false;
-  double value = 0, scale = 1;
-  bool fraction = false;
-  for (; i < n; i++) {
-    if (data[i] == '.' && !fraction && i + 1 < n) {
-      fraction = true;
-      continue;
-    }
-    if (data[i] < '0' || data[i] > '9')
-      return false;
-    value = value * 10 + (data[i] - '0');
-    if (fraction)
-      scale *= 10;
-  }
-  *result = (negative ? -value : value) / scale;
-  return true;
+  data[n] = 0;
+  const char *text = data;
+  return decimal(&text, result) && text == data + n;
 }
 
 int run(long argc, const char **argv) {
   if (argc != 4)
-    FAIL("usage: pi-sender GCS_IPV4 SYSTEM_ID IIO_DIRECTORY");
+    FAIL("usage: pi-sender GCS_IPV4 SYSTEM_ID IIO_DIRECTORY|-");
   struct address dest = {.family = AF_INET, .port = {14550 >> 8, 14550 & 255}};
   const char *ip = argv[1], *id = argv[2];
   for (int i = 0; i < 4; i++)
@@ -120,12 +142,14 @@ int run(long argc, const char **argv) {
   uint8_t system;
   if (!octet(&id, &system, '\0') || !system)
     FAIL("system ID must be 1..255");
-  long directory = call(OPENAT, AT_FDCWD, (long)argv[3], 0);
-  if (directory < 0)
-    FAIL("cannot open IIO directory");
   long sock = call(SOCKET, AF_INET, SOCK_DGRAM, 0);
   if (sock < 0)
     FAIL("cannot open UDP socket");
+  if (argv[3][0] == '-' && !argv[3][1])
+    return stream(sock, &dest, system);
+  long directory = call(OPENAT, AT_FDCWD, (long)argv[3], 0);
+  if (directory < 0)
+    FAIL("cannot open IIO directory");
 
   // MAV_TYPE_ONBOARD_CONTROLLER, MAV_AUTOPILOT_INVALID, MAV_STATE_ACTIVE.
   const m2_heartbeat heartbeat = {
@@ -146,13 +170,11 @@ int run(long argc, const char **argv) {
         .f_temperature = (int16_t)((milli + (milli < 0 ? -5 : 5)) / 10)};
     size_t n = m2_heartbeat_encode(frame, sizeof frame, seq++, system,
                                    COMPONENT, &heartbeat);
-    if (!n || syscall6(SENDTO, sock, (long)frame, n, 0, (long)&dest,
-                       sizeof dest) != (long)n)
+    if (!send_frame(sock, &dest, frame, n))
       FAIL("heartbeat send failed");
     n = m2_scaled_pressure_encode(frame, sizeof frame, seq++, system, COMPONENT,
                                   &pressure);
-    if (!n || syscall6(SENDTO, sock, (long)frame, n, 0, (long)&dest,
-                       sizeof dest) != (long)n)
+    if (!send_frame(sock, &dest, frame, n))
       FAIL("pressure send failed");
     now.sec++;
     if (call(CLOCK_NANOSLEEP, CLOCK_BOOTTIME, TIMER_ABSTIME, (long)&now) < 0)

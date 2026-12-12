@@ -195,8 +195,7 @@ def codec(message, name, number):
         *unpack, '    return true;', '}', ''])
 
 
-def generate(path, selected):
-    blocks = [PREAMBLE]
+def definitions(path, selected):
     ids, names = set(), set()
     for msg in messages(path, set()):
         name = identifier(msg.attrib['name'])
@@ -207,11 +206,42 @@ def generate(path, selected):
             raise ValueError(f'invalid or conflicting message: {number} {name}')
         ids.add(number)
         names.add(name.lower())
-        blocks.append(codec(msg, name, number))
+        yield msg, name, number
     missing = sorted(n for n in selected if n.lower() not in names)
     if missing or not ids:
         raise ValueError('no definitions for ' + (', '.join(missing) or str(path)))
+
+
+def generate(path, selected):
+    blocks = [PREAMBLE]
+    blocks.extend(codec(*item) for item in definitions(path, selected))
     return '\n'.join([*blocks, '#endif\n'])
+
+
+def catalog(path, selected):
+    """Field offsets and types for the no-libc sender's named input mode."""
+    fields, entries = [], []
+    for msg, name, number in definitions(path, selected):
+        base, extensions = layout(msg)
+        start = len(fields)
+        offset = 0
+        for field in base + extensions:
+            if field.version:
+                kind = 'VERSION'
+            elif field.kind == 'char':
+                kind = 'CHAR'
+            elif field.kind in ('float', 'double'):
+                kind = 'REAL'
+            else:
+                kind = 'UNSIGNED' if field.kind.startswith('u') else 'SIGNED'
+            fields.append(f'    {{"{field.name}", {offset}, {field.width}, '
+                          f'{field.array or 1}, M2_{kind}}},')
+            offset += field.size
+        entries.append(f'    {{"{name}", {number}, {crc_extra(name, base)}, {offset}, '
+                       f'{len(fields) - start}, m2_fields + {start}}},')
+    return '\n'.join([
+        'static const struct field m2_fields[] = {', *fields, '};',
+        'static const struct message m2_messages[] = {', *entries, '};', ''])
 
 
 if __name__ == '__main__':
@@ -219,9 +249,11 @@ if __name__ == '__main__':
     parser.add_argument('dialect', type=Path)
     parser.add_argument('messages', nargs='*', help='message names (default: all)')
     parser.add_argument('-o', '--output', required=True, type=Path)
+    parser.add_argument('--catalog', action='store_true', help='emit Pi input field metadata instead of a codec')
     args = parser.parse_args()
     try:
-        header = generate(args.dialect, set(args.messages))
+        render = catalog if args.catalog else generate
+        header = render(args.dialect, set(args.messages))
         args.output.write_text(header, encoding='ascii')
     except (ValueError, OSError, ET.ParseError, KeyError) as error:
         parser.error(str(error))

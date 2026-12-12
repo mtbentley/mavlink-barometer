@@ -1,0 +1,130 @@
+"""Compare the no-libc sender's stdin mode with official C encoders on loopback."""
+import os
+from pathlib import Path
+import socket
+import subprocess as sp
+import sys
+import tempfile
+
+from generate import messages
+from verify_common import C_REV, XML_REV, fetch
+from verify_qgc import running
+
+
+HERE = Path(__file__).resolve().parent
+CUSTOM = '''<mavlink><include>common.xml</include><messages>
+<message id="66051" name="ENV_SAMPLE">
+  <field type="uint64_t" name="stamp"/>
+  <field type="int64_t" name="delta"/>
+  <field type="double[2]" name="values"/>
+  <extensions/>
+  <field type="char[10]" name="label"/>
+</message></messages></mavlink>'''
+
+
+def fixtures(xml, root, reference):
+    # Use XML declaration order, not the generator's layout or CRC routines.
+    lines = []
+    with (root / 'reference.c').open('w') as out:
+        print('''#include <stdio.h>
+#include <common/mavlink.h>
+int main(void) {
+    mavlink_message_t msg;
+    uint8_t bytes[MAVLINK_MAX_PACKET_LEN];''', file=out)
+        for msg in messages(xml, set()):
+            name = msg.attrib['name']
+            tag = name.lower()
+            tokens = [name]
+            print(f'    {{ mavlink_{tag}_t value = {{0}};', file=out)
+            for i, field in enumerate(msg.findall('field'), 1):
+                key = field.attrib['name']
+                kind, bracket, count = field.attrib['type'].partition('[')
+                length = int(count[:-1]) if bracket else 1
+                if kind == 'uint8_t_mavlink_version':
+                    continue
+                if kind == 'char':
+                    text = 'lab A'[:length]
+                    tokens.append(f'{key}="{text}"')
+                    print(f'        memcpy(value.{key}, "{text}", {len(text)});', file=out)
+                    continue
+                values = []
+                for j in range(length):
+                    number = (i + j) % 100 + 1
+                    if kind.startswith('int'):
+                        number = -number
+                    elif kind in ('float', 'double'):
+                        number += 0.25
+                    values.append(str(number))
+                    suffix = f'[{j}]' if bracket else ''
+                    print(f'        value.{key}{suffix} = {number};', file=out)
+                tokens.append(f'{key}={",".join(values)}')
+            lines.append(' '.join(tokens))
+            print(f'''        mavlink_msg_{tag}_encode(42, 191, &msg, &value);
+        unsigned n = mavlink_msg_to_send_buffer(bytes, &msg);
+        for (unsigned i=0; i<n; ++i) printf("%02x", bytes[i]);
+        puts("");
+    }}''', file=out)
+        print('}', file=out)
+    sp.run([os.environ.get('CC', 'cc'), '-std=c99', '-isystem', reference,
+            'reference.c', '-o', 'reference'], cwd=root, check=True)
+    expected = sp.check_output([root / 'reference'], text=True).splitlines()
+    if len(lines) != 235 or len(expected) != len(lines):
+        raise AssertionError('incomplete common dialect')
+    (root / 'input').write_text('\n'.join(lines))
+    (root / 'expected').write_text('\n'.join(expected))
+
+
+def exercise(root):
+    sp.run(['ip', 'link', 'set', 'lo', 'up'], check=True)
+    command = ['qemu-aarch64', root / 'pi-sender', '127.0.0.1', '42', '-']
+    lines = (root / 'input').read_text().splitlines()
+    expected = (root / 'expected').read_text().splitlines()
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+        udp.bind(('127.0.0.1', 14550))
+        udp.settimeout(2)
+        with running(command, stdin=sp.PIPE, text=True) as sender:
+            for line, wire in zip(lines, expected, strict=True):
+                print(line, file=sender.stdin, flush=True)
+                actual = udp.recv(512).hex()
+                if actual != wire:
+                    raise AssertionError((line.split()[0], actual, wire))
+            # Push a final unterminated record past the sender's read buffer.
+            sender.stdin.write('ENV_SAMPLE' + ' ' * 1200 + 'label="lab A" values=1.5,-2.25 '
+                               'delta=-9223372036854775808 stamp=18446744073709551615')
+            sender.stdin.close()
+            if sender.wait(timeout=2) != 0:
+                raise AssertionError('custom input failed')
+            frame = udp.recv(512)
+            if frame[7:-2] != bytes.fromhex('030201 ffffffffffffffff 0000000000000080 '
+                                           '000000000000f83f 00000000000002c0') + b'lab A':
+                raise AssertionError(frame.hex())
+        for bad in ['UNKNOWN', 'PING bogus=1', 'PING seq=1 seq=2', 'PING seq=-1',
+                    'PING seq=4294967296', 'ENV_SAMPLE stamp=18446744073709551616',
+                    'ENV_SAMPLE values=1', 'ENV_SAMPLE label="0123456789x"', 'X' * 8192]:
+            result = sp.run(command, input=bad, text=True, capture_output=True, timeout=2)
+            if result.returncode != 1:
+                raise AssertionError(f'invalid record not rejected: {bad[:80]}')
+        udp.setblocking(False)
+        try:
+            raise AssertionError(f'invalid record transmitted: {udp.recv(512).hex()}')
+        except BlockingIOError:
+            pass
+    print('All 235 ARM-encoded frames matched official C; custom dialect and invalid inputs passed.')
+
+
+def main():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        xml = fetch(root, 'mavlink', XML_REV) / 'message_definitions/v1.0/common.xml'
+        reference = fetch(root, 'c_library_v2', C_REV)
+        custom = xml.with_name('environment.xml')
+        custom.write_text(CUSTOM)
+        sp.run(['sh', 'build_pi.sh', custom], cwd=HERE, env=dict(os.environ, BUILD_DIR=tmp), check=True)
+        fixtures(xml, root, reference)
+        sp.run(['unshare', '--map-current-user', '--net', '--keep-caps', sys.executable, '-c',
+                'from verify_stream import exercise, Path; import sys; exercise(Path(sys.argv[1]))',
+                root], cwd=HERE, check=True)
+
+
+if __name__ == '__main__':
+    main()
