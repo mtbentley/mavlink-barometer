@@ -22,6 +22,8 @@ Enable MAVLink forwarding in QGroundControl, set the destination to `127.0.0.1:1
 
 This passive listener reports forwarded heartbeats on stderr and pressure on stdout (`SCALED_PRESSURE`, `SCALED_PRESSURE2/3`, or `HIGHRES_IMU` with updated absolute pressure). A heartbeat alone contains no readings. Check QGC’s MAVLink Inspector for which messages the source sends.
 
+**Live test (Linux):** `python3 verify_qgc.py` launches real QGroundControl 4.4.5 under Xvfb with a temporary profile and isolated loopback network. It sends synthetic MAVLink 1/2 traffic through QGC and checks both receivers. Requires Python 3.11+, Git (fetches pinned XML), a C99 compiler, `QGroundControl`, `Xvfb`, `ip`, and `unshare` with unprivileged user/network namespaces enabled. Set `TMPDIR` to an executable filesystem if `/tmp` is mounted `noexec`.
+
 ## Standalone C99 header
 
 Use a local [MAVLink XML dialect](https://github.com/mavlink/mavlink/tree/master/message_definitions/v1.0) with its relative includes, or your own XML. Omit the message names to emit the whole dialect.
