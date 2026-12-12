@@ -12,7 +12,7 @@ sh build_pi.sh path/to/common.xml
 ./pi-sender 192.0.2.10 42 /sys/bus/iio/devices/iio:device0
 ```
 
-The Pi reads `in_pressure_input` (kPa) and `in_temp_input` (millidegrees Celsius) once per second. Both processed [Linux IIO attributes](https://docs.kernel.org/ABI/testing/sysfs-bus-iio.html) must be readable. Invalid readings stop the sender. It sends an unsigned MAVLink 2 companion heartbeat and `SCALED_PRESSURE` (hPa, centidegrees, differential set to zero) to UDP 14550. Timestamps use Pi boot time. Component 191 must be free on that system. This is not an autopilot; it doesn't make QGC discover a standalone vehicle.
+The Pi reads `in_pressure_input` (kPa) and `in_temp_input` (millidegrees Celsius) once per second. Both processed [Linux IIO attributes](https://github.com/torvalds/linux/blob/master/Documentation/ABI/testing/sysfs-bus-iio) must be readable. Invalid readings stop the sender. It sends an unsigned MAVLink 2 companion heartbeat and `SCALED_PRESSURE` (hPa, centidegrees, differential set to zero) to UDP 14550. Timestamps use Pi boot time. Component 191 must be free on that system. This is not an autopilot; it doesn't make QGC discover a standalone vehicle.
 
 The wire carries a message ID, not a schema. At build time the generator sorts base fields by descending element width (preserving ties) and derives `CRC_EXTRA` from the message name and ordered base field types, names and array lengths. Extensions stay in declaration order and don't change `CRC_EXTRA`. Their transmitted bytes still count toward the packet CRC. `test_wire_compatibility_across_dialects` demonstrates both cases with compiled encoders.
 
