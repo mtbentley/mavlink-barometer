@@ -40,6 +40,22 @@ class TelemetryTests(unittest.TestCase):
         self.assertEqual(list(barometer.samples(corrupt + zero + extended)),
                          [(1, 191, 0, 0, 0, 0), (1, 191, 1, 2, 3, 4)])
 
+    def test_qgc_mixed_forwarding(self):
+        # Independent common-dialect frames: heartbeat, v1 pressure2, v2 pressure3, IMU.
+        heartbeat = bytes.fromhex('fd090000002a010000000000000002030004039f13')
+        pressure2 = bytes.fromhex('fe10002a01896400000000407d440000000034080000ba7a')
+        pressure3 = bytes.fromhex('fd0e0000002a018f0000c800000000007a440000803f70fe8b35')
+        imu = bytes.fromhex('fd3e0000002a01690000e093040000000000' + '00' * 36 +
+                            '00407a4400000040000000000000b84100168d6a')
+        corrupt = pressure3[:-1] + b'\0'
+        packet = heartbeat + pressure2 + corrupt + pressure3 + imu
+        diagnostics = io.StringIO()
+        with contextlib.redirect_stderr(diagnostics):
+            self.assertEqual(list(barometer.samples(packet, qgc=True)), [
+                (42, 1, 100, 1013, 0, 2100), (42, 1, 200, 1000, 1, -400),
+                (42, 1, 300, 1001, 2, 2300)])
+        self.assertEqual(diagnostics.getvalue(), '42:1 HEARTBEAT\n')
+
     def test_truncated_datagram_does_not_swallow_next_frame(self):
         self.publish('1000 1013.25 0 21.5\n1100 999.5 -0.25 -4.32\n')
         first, second = self.receiver.recv(512), self.receiver.recv(512)

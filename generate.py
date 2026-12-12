@@ -128,9 +128,36 @@ static inline size_t m2_finish(uint8_t *out, size_t len, uint32_t id, uint8_t ex
     return len + 12;
 }
 
+static inline size_t m2_header(const uint8_t *in) {
+    return in[0] == 0xfd ? 10 : 6;
+}
+
+static inline uint32_t m2_id(const uint8_t *in) {
+    if (in[0] == 0xfe) return in[5];
+    return in[7] | (uint32_t)in[8] << 8 | (uint32_t)in[9] << 16;
+}
+
+/* Feed one byte at a time. Decode a completed candidate before the next byte. */
+typedef struct {
+    uint8_t frame[280];
+    size_t used;
+} m2_stream;
+
+static inline size_t m2_feed(m2_stream *s, uint8_t byte) {
+    if (!s->used && byte != 0xfd && byte != 0xfe) return 0;
+    s->frame[s->used++] = byte;
+    if (s->used < 3) return 0;
+    size_t n = m2_header(s->frame) + s->frame[1] + 2;
+    if (s->frame[0] == 0xfd && (s->frame[2] & 1)) n += 13;
+    if (s->used < n) return 0;
+    s->used = 0;
+    return n;
+}
+
 static inline bool m2_valid(const uint8_t *in, size_t n, uint32_t id, uint8_t extra) {
-    if (n < 13 || in[0] != 0xfd || n != (size_t)in[1] + 12 || in[2]) return false;
-    if (id != (in[7] | (uint32_t)in[8] << 8 | (uint32_t)in[9] << 16)) return false;
+    if (n < 9 || (in[0] != 0xfd && in[0] != 0xfe) || !in[1]) return false;
+    if (n != m2_header(in) + in[1] + 2 || (in[0] == 0xfd && in[2])) return false;
+    if (m2_id(in) != id) return false;
     uint16_t crc = m2_crc(in + 1, n - 3, extra);
     return in[n-2] == (uint8_t)crc && in[n-1] == (crc >> 8);
 }
@@ -162,7 +189,8 @@ def codec(message, name, number):
         f'static inline bool {tag}_decode({tag} *msg, const uint8_t *in, size_t n) {{',
         f'    if (!m2_valid(in, n, {number}, {extra})) return false;',
         f'    uint8_t data[{pos}] = {{0}};',
-        '    memcpy(data, in + 10, in[1] < sizeof data ? in[1] : sizeof data);',
+        '    size_t len = in[1];',
+        '    memcpy(data, in + m2_header(in), len < sizeof data ? len : sizeof data);',
         *unpack, '    return true;', '}', ''])
 
 

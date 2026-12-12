@@ -54,6 +54,24 @@ int main(void) {
     m2_readings decoded;
     assert(m2_readings_decode(&decoded, frame, n));
     assert(decoded.f_gain == 1.5 && decoded.f_values[1] == 513 && decoded.f_delta == -2);
+    m2_stream stream = {0};
+    assert(!m2_feed(&stream, 42));
+    for (size_t i = 0; i < n; ++i)
+        assert(m2_feed(&stream, frame[i]) == (i+1 == n ? n : 0));
+    assert(m2_id(stream.frame) == 66051);
+    assert(m2_readings_decode(&decoded, stream.frame, n));
+    for (size_t i = 0; i < sizeof reference; ++i)
+        assert(m2_feed(&stream, reference[i]) == (i+1 == sizeof reference ? sizeof reference : 0));
+    assert(m2_scaled_pressure_decode(&p, stream.frame, sizeof reference));
+    uint8_t v1[22] = {0xfe,14,7,1,191,29};
+    memcpy(v1+6, reference+10, 14);
+    uint16_t crc = m2_crc(v1+1, 19, 115);
+    v1[20] = crc;
+    v1[21] = crc >> 8;
+    for (size_t i = 0; i < sizeof v1; ++i)
+        assert(m2_feed(&stream, v1[i]) == (i+1 == sizeof v1 ? sizeof v1 : 0));
+    assert(m2_scaled_pressure_decode(&p, stream.frame, sizeof v1));
+    assert(p.f_temperature == 2150 && p.f_press_abs == 1013.25f);
     return 0;
 }
 '''

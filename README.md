@@ -16,6 +16,12 @@ printf '1000 1013.25 0 21.5\n1100 999.5 -0.25 -4.32\n' | python3 barometer.py pu
 
 Each line: milliseconds since boot, absolute hPa, differential hPa, °C. Invalid rows are skipped. UDP port 14550 by default; each datagram must contain complete frames.
 
+## QGroundControl forwarding
+
+Enable MAVLink forwarding in QGroundControl, set the destination to `127.0.0.1:14445`, and restart QGC. On the same machine run `python3 barometer.py qgc 127.0.0.1`. Use `--port` if you chose a different forwarding port. Leave QGC’s vehicle port (usually 14550) alone.
+
+This passive listener reports forwarded heartbeats on stderr and pressure on stdout (`SCALED_PRESSURE`, `SCALED_PRESSURE2/3`, or `HIGHRES_IMU` with updated absolute pressure). A heartbeat alone contains no readings. Check QGC’s MAVLink Inspector for which messages the source sends.
+
 ## Standalone C99 header
 
 Use a local [MAVLink XML dialect](https://github.com/mavlink/mavlink/tree/master/message_definitions/v1.0) with its relative includes, or your own XML. Omit the message names to emit the whole dialect.
@@ -36,7 +42,19 @@ int main(void) {
 }
 ```
 
-Pass sequence, system ID and component ID in that order. Encode returns the byte count or zero for insufficient capacity. Decode takes one complete unsigned MAVLink 2 frame. Use one generated header per program on systems with IEEE 754 floats and doubles. Transport and sequence tracking are up to the caller.
+Encode returns the byte count or zero for insufficient capacity. Decode accepts one complete unsigned MAVLink 1 or 2 frame. For mixed traffic, feed bytes to a zero-initialized `m2_stream`:
+
+```c
+m2_stream stream = {0};
+for (size_t i = 0; i < length; ++i) {
+    size_t n = m2_feed(&stream, bytes[i]);
+    if (n && m2_scaled_pressure_decode(&decoded, stream.frame, n)) {
+        /* Use decoded.f_press_abs here. */
+    }
+}
+```
+
+Keep state across chunks of a continuous stream, but start fresh per QGC datagram to isolate truncation. `m2_feed` frames candidates; the decoder checks ID and CRC. Transport and sequence tracking are caller-owned. Use IEEE 754 floats and doubles.
 
 Tests (Python 3.11+ and a C99 compiler): `python3 -m unittest`.
 

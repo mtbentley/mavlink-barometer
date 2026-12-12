@@ -10,13 +10,15 @@ import sys
 # common.xml: SCALED_PRESSURE (29), excluding the optional second temperature.
 PRESSURE = struct.Struct('<Iffh')
 CRC_EXTRA = 115
+EXTRAS = {0: 50, 29: CRC_EXTRA, 105: 93, 137: 195, 143: 131}
+HIGHRES = struct.Struct('<Q36xff4xfH')
 ONBOARD_COMPUTER = 191
 
 
-def checksum(body):
+def checksum(body, extra=CRC_EXTRA):
     # CRC-16/MCRF4XX over header (without magic), payload and CRC_EXTRA.
     crc = 0xffff
-    for byte in body + bytes([CRC_EXTRA]):
+    for byte in body + bytes([extra]):
         x = (crc ^ byte) & 0xff
         x ^= (x << 4) & 0xff
         crc = (crc >> 8) ^ (x << 8) ^ (x << 3) ^ (x >> 4)
@@ -32,7 +34,7 @@ def encode(sequence, system_id, timestamp, absolute, differential, temperature):
     return b'\xfd' + body + checksum(body)
 
 
-def samples(datagram):
+def samples(datagram, *, qgc=False):
     offset = 0
     while offset + 8 <= len(datagram):
         start = offset
@@ -56,9 +58,20 @@ def samples(datagram):
         offset = end + 2 + (13 if flags & 1 else 0)
         if offset > len(datagram):
             return
-        if flags or message != 29 or not size:
+        if flags or not size or message not in EXTRAS:
             continue
-        if checksum(datagram[start + 1:end]) != datagram[end:offset]:
+        if not qgc and message != 29:
+            continue
+        if checksum(datagram[start + 1:end], EXTRAS[message]) != datagram[end:offset]:
+            continue
+        if message == 0:
+            print(f'{system}:{component} HEARTBEAT', file=sys.stderr, flush=True)
+            continue
+        if message == 105:
+            data = datagram[payload:end].ljust(HIGHRES.size, b'\0')
+            us, absolute, diff, temp, updated = HIGHRES.unpack_from(data)
+            if updated & (1 << 9):
+                yield system, component, us // 1000, absolute, diff, temp * 100
             continue
         data = datagram[payload:min(end, payload + PRESSURE.size)]
         yield system, component, *PRESSURE.unpack(data.ljust(PRESSURE.size, b'\0'))
@@ -88,30 +101,31 @@ def publish(sock, system_id):
         sequence = (sequence + 1) & 0xff
 
 
-def listen(sock):
+def listen(sock, *, qgc=False):
     while True:
-        for system, component, ms, absolute, differential, temp in samples(sock.recv(65535)):
+        for system, component, ms, absolute, differential, temp in samples(sock.recv(65535), qgc=qgc):
             print(f'{system}:{component} {ms} ms  abs={absolute:.2f} hPa  '
                   f'diff={differential:.2f} hPa  temp={temp / 100:.2f} C', flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('mode', choices=['publish', 'listen'])
-    parser.add_argument('host', help='destination for publish, local bind address for listen')
-    parser.add_argument('--port', type=int, default=14550)
+    parser.add_argument('mode', choices=['publish', 'listen', 'qgc'])
+    parser.add_argument('host', help='destination for publish, local bind address for listen/qgc')
+    parser.add_argument('--port', type=int, help='UDP port (qgc: 14445, otherwise: 14550)')
     parser.add_argument('--system-id', type=int, default=1)
     args = parser.parse_args()
     if not 1 <= args.system_id <= 255:
         parser.error('--system-id must be 1..255')
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-        address = (args.host, args.port)
+        port = args.port if args.port is not None else (14445 if args.mode == 'qgc' else 14550)
+        address = (args.host, port)
         if args.mode == 'publish':
             sock.connect(address)
             publish(sock, args.system_id)
         else:
             sock.bind(address)
-            listen(sock)
+            listen(sock, qgc=args.mode == 'qgc')
 
 
 if __name__ == '__main__':
