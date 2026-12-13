@@ -7,8 +7,11 @@ import argparse
 from contextlib import closing
 import csv
 import io
+import json
+import os
 from pathlib import Path
 import runpy
+import signal
 import socket
 import struct
 import subprocess as sp
@@ -17,6 +20,7 @@ import tempfile
 import xml.etree.ElementTree as ET
 
 from pymavlink import mavextra, mavutil
+from pymavlink.dialects.v10 import common as v1
 from pymavlink.generator import mavgen
 
 
@@ -47,6 +51,23 @@ def gps(i, lat=515000000, lon=-1200000, fix=3, speed=0, course=0):
     return link.gps_raw_int_encode(i * 1000000, fix, lat, lon, 50000, 100, 100, speed, course, 12)
 
 
+def eof_timeout(reader):
+    # Arm only once the file has been fully consumed, not during import or indexing.
+    def expired(signum, frame):
+        raise TimeoutError('watchdog expired')
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, 0.5)
+        result = reader.recv_match(blocking=True, timeout=0.05)
+        print('50 ms EOF timeout returned:', result)
+    except TimeoutError as error:
+        print('50 ms EOF timeout:', error)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
 def readers(root):
     for n in (10, 260):
         path = root / 'clean.tlog'
@@ -59,6 +80,8 @@ def readers(root):
                     raise AssertionError('fixture did not read back in order')
                 print(type(r).__name__, n, 'initial/count/lost/loss%:', initial, r.mav_count,
                       r.mav_loss, round(r.packet_loss(), 3))
+                if n == 10:
+                    eof_timeout(r)
             if n == 10:
                 for first, second in [('ATTITUDE', 'SCALED_PRESSURE'), (None, 'ATTITUDE')]:
                     with closing(reader(str(path))) as r:
@@ -85,12 +108,64 @@ def helpers():
         print('airspeed_ratio:', error)
 
 
+def fixture(cls):
+    values = []
+    for name, kind in zip(cls.fieldnames, cls.fieldtypes, strict=True):
+        count = cls.array_lengths[cls.ordered_fieldnames.index(name)]
+        values.append(b'a' if kind == 'char' else [1] * count if count else 1)
+    return cls(*values)
+
+
+def wire_versions(root, c_receiver):
+    native = v1.MAVLink(None, srcSystem=42, srcComponent=1)
+    link.seq = 0
+    longer = []
+    for number, cls in v1.mavlink_map.items():
+        reference = fixture(cls).pack(native)
+        forced = fixture(mavutil.mavlink.mavlink_map[number]).pack(link, force_mavlink1=True)
+        if reference == forced:
+            continue
+        if not (forced[0] == 0xfe and forced[1] > reference[1] and
+                reference[2:-2] == forced[2:len(reference) - 2]):
+            raise AssertionError(f'unexpected wire difference for {cls.msgname}')
+        longer.append(cls.msgname)
+    print('longer forced v1 payloads:', len(longer), '/', len(v1.mavlink_map), longer)
+
+    parsers = []
+    if c_receiver:
+        from verify_common import fetch
+        headers = fetch(root, 'c_library_v1', 'c00c1bf604246fd73cb580c990a9013d1ec51860')
+        for mode, flags in [('default', []), ('strict', ['-DMAVLINK_CHECK_MESSAGE_LENGTH'])]:
+            program = root / mode
+            sp.run([os.environ.get('CC', 'cc'), '-std=c99', '-isystem', headers, *flags,
+                    Path(__file__).with_name('verify_rollover.c'), '-o', program], check=True)
+            parsers.append(program)
+
+    for msg, reference in [(pressure(1), native.scaled_pressure_encode(1000, 1013.25, 0, 2000)),
+                           (attitude(1), native.attitude_encode(1000, 0, 0, 0, 1, 0, 0))]:
+        frame = msg.pack(link)
+        payload = link.decode(bytearray(frame)).get_payload()
+        print(msg.get_type(), 'v2 declared/returned payload bytes:', frame[1], len(payload))
+        for kind, packet in [('native', reference.pack(native)), ('forced', msg.pack(link, force_mavlink1=True))]:
+            accepted = [p.name for p in parsers if sp.check_output([p], input=packet, timeout=3)]
+            print(msg.get_type(), kind, 'v1 payload:', packet[1], 'accepted by:', accepted if parsers else 'not tested')
+
+
 def tools(root, scripts):
     def run(name, path, *args, check=True):
         return sp.run([sys.executable, scripts / (name + '.py'), *args, path], capture_output=True,
                       text=True, check=check, timeout=15)
 
     path = root / 'sample.tlog'
+    for wind_z in (0.0, float('nan')):
+        wind = link.wind_cov_encode(1234, 1, 2, wind_z, 0.1, 0.1, 100, 1, 1)
+        log(path, [wind])
+        dump = run('mavlogdump', path, '--format', 'json')
+        for origin, text in [('to_json', wind.to_json()), ('mavlogdump', dump.stdout)]:
+            # Python accepts nonstandard NaN by default. Record every such token.
+            constants = []
+            json.loads(text, parse_constant=constants.append)
+            print(origin, 'wind_z', wind_z, 'non-JSON constants:', constants)
     for text in [b'pressure OK', b'pressure, OK']:
         log(path, [link.statustext_encode(6, text)])
         result = run('mavlogdump', path, '--types', 'STATUSTEXT', '--format', 'csv')
@@ -104,11 +179,7 @@ def tools(root, scripts):
     # Exercise legal field shapes, not necessarily meaningful physical readings.
     failures = 0
     for cls in mavutil.mavlink.mavlink_map.values():
-        values = []
-        for name, kind in zip(cls.fieldnames, cls.fieldtypes, strict=True):
-            count = cls.array_lengths[cls.ordered_fieldnames.index(name)]
-            values.append(b'a' if kind == 'char' else [1] * count if count else 1)
-        msg = decoded(cls(*values))
+        msg = decoded(fixture(cls))
         try:
             mavutil.dump_message_verbose(io.StringIO(), msg)
         except TypeError:
@@ -192,10 +263,12 @@ def arrays(root):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--tools', type=Path, default=Path(sys.executable).parent)
+    parser.add_argument('--c-receiver', action='store_true', help='fetch and compile the official v1 C parser')
     args = parser.parse_args()
     print(mavutil.__file__)
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
+        wire_versions(root, args.c_receiver)
         readers(root)
         helpers()
         tools(root, args.tools)

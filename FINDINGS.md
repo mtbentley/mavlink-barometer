@@ -18,6 +18,8 @@ export MAVLINK20=1 MAVLINK_DIALECT=common TZ=America/New_York
 python verify_pymavlink.py
 ```
 
+Append `--c-receiver` to either probe command to include the pinned v1 C parser (Git, C compiler and executable `TMPDIR` required).
+
 For the source comparison use the same environment, substituting the following for the final command. `--tools` selects the matching CLI directory; `PYTHONPATH` selects the library. Run from the repository root. The XML and generator are pinned independently.
 
 ```sh
@@ -32,17 +34,37 @@ import sys
 from pathlib import Path
 from pymavlink.generator import mavgen
 root = Path(sys.argv[1])
-out = root / 'pymavlink/dialects/v20/common.py'
-out.parent.mkdir(parents=True, exist_ok=True)
-opts = mavgen.Opts(str(out), wire_protocol='2.0', language='Python3', validate=False)
-if not mavgen.mavgen(opts, [str(root / 'mavlink/message_definitions/v1.0/common.xml')]):
-    raise SystemExit('generation failed')
+for version, folder in [('1.0', 'v10'), ('2.0', 'v20')]:
+    out = root / 'pymavlink/dialects' / folder / 'common.py'
+    out.parent.mkdir(parents=True, exist_ok=True)
+    opts = mavgen.Opts(str(out), wire_protocol=version, language='Python3', validate=False)
+    if not mavgen.mavgen(opts, [str(root / 'mavlink/message_definitions/v1.0/common.xml')]):
+        raise SystemExit('generation failed')
 PY
 python verify_pymavlink.py --tools "$work/pymavlink/tools"
 unset PYTHONPATH
 ```
 
 Unless noted, results below reproduced on both [pymavlink 2.4.50](https://pypi.org/project/pymavlink/2.4.50/) with its bundled dialect and [d49cee2](https://github.com/ArduPilot/pymavlink/tree/d49cee2f182ae3e95d263ca295bb7736501d08db) with [common.xml](https://github.com/mavlink/mavlink/tree/8cd1fd9bf2d1d4cbe2e8a1db6e4f8062faef7212/message_definitions/v1.0). The two dialects contain different metadata, so a difference is not by itself evidence of a code regression.
+
+## MAVLink 1 compatibility and payload access
+
+**Forcing v1 output is not equivalent to using the v1 binding.** The [protocol excludes extension fields from MAVLink 1](https://mavlink.io/en/guide/define_xml_element.html#message_extensions). With the same source IDs and sequence, `pressure(1).pack(link, force_mavlink1=True)` on a v2 binding includes two extra zero bytes for the unprovided differential temperature. The [Python packer](https://github.com/ArduPilot/pymavlink/blob/d49cee2f182ae3e95d263ca295bb7736501d08db/generator/mavgen_python.py#L348-L360) skips v2 zero trimming without shortening the payload to the v1 base fields. No matching upstream report found.
+
+| Common dialect | Native v1 message types tested | Longer forced v1 payloads | Byte-identical controls |
+|---|---:|---:|---:|
+| 2.4.50 wheel | 140 | 49 | 91 |
+| Pinned source | 142 | 52 | 90 |
+
+`--c-receiver` passes each of the following frames separately through the [official v1 C parser](https://github.com/mavlink/c_library_v1/blob/c00c1bf604246fd73cb580c990a9013d1ec51860/mavlink_helpers.h#L347-L356). These checks establish actual rejection for the pressure example, not for every type in the sweep.
+
+| Frame | Payload bytes | Default parser | `MAVLINK_CHECK_MESSAGE_LENGTH` |
+|---|---:|---|---|
+| Native v1 `SCALED_PRESSURE` | 14 | Accepted | Accepted |
+| Forced v1 `SCALED_PRESSURE` | 16 | Accepted | Rejected |
+| Native and forced `ATTITUDE` | 28 | Accepted | Accepted |
+
+**Decoded v2 payload accessor (fixed upstream).** For the ordinary unsigned v2 pressure frame, `get_payload()` returns 18 bytes instead of the declared 14 in 2.4.50. The extra prefix is the component ID and three message-ID bytes. The pinned source returns 14: [PR #1229](https://github.com/ArduPilot/pymavlink/pull/1229) changed the fixed six-byte offset to the actual header length. This affects the raw accessor, not the decoded pressure value.
 
 ## Log reading and recording
 
@@ -51,6 +73,7 @@ Unless noted, results below reproduced on both [pymavlink 2.4.50](https://pypi.o
 | Finding | Observation and control | Upstream status |
 |---|---|---|
 | Phantom packet loss | Before the first user read, the indexed reader already counts two packets. After 10 it reports 12 received and 254 lost. After 260 it reports 262 received and 254 lost (49.22%). The sequential reader reports 10 or 260 received and zero lost. | No match found |
+| Timeout ignored at EOF | After the last packet, `recv_match(blocking=True, timeout=0.05)` returns `None` on the sequential reader but the indexed reader still waits when a 500 ms watchdog interrupts it. Its [loop](https://github.com/ArduPilot/pymavlink/blob/d49cee2f182ae3e95d263ca295bb7736501d08db/mavutil.py#L1687-L1714) uses the timeout for each wait, never as a deadline. | No match found. [#1352](https://github.com/ArduPilot/pymavlink/pull/1352) concerns clock choice, not this missing deadline. |
 | Future data affects conditions | `SCALED_PRESSURE.press_abs > 1000` matches `ATTITUDE` sequence 0, before the first pressure reading. Sequential reading first matches pressure at sequence 1. | No match found |
 | Changing filters skips or repeats messages | Asking for attitude then pressure returns sequences 0 and 9 instead of 0 and 1. An unfiltered read followed by an attitude filter returns 0 twice instead of 0 and 2. | No match found |
 | Empty UDP recording | `setup_logfile_raw()` and `setup_logfile()` produce zero bytes after three successful UDP reads, even after closing both files. The file-reader control writes 78 and 102 bytes respectively. | [Open #419](https://github.com/ArduPilot/pymavlink/issues/419) reports the timestamped case; raw logging shares the same path. |
@@ -63,6 +86,7 @@ Unless noted, results below reproduced on both [pymavlink 2.4.50](https://pypi.o
 | Finding | Reproduction and result | Upstream status |
 |---|---|---|
 | CSV column shift | `mavlogdump.py --format csv --types STATUSTEXT` produces five header columns. Python's CSV reader sees five values for `pressure OK` but six for `pressure, OK`. The text is not quoted. | No match found. [#1350](https://github.com/ArduPilot/pymavlink/pull/1350) concerns the tab alias, not quoting. |
+| Nonstandard JSON for unknown wind | [WIND_COV](https://mavlink.io/en/messages/common.html#WIND_COV) specifies NaN for unknown wind. Both `to_json()` and `mavlogdump.py --format json` emit bare `NaN` for unknown `wind_z`, invalid under [RFC 8259 §6](https://www.rfc-editor.org/rfc/rfc8259#section-6). The zero-wind control has no nonstandard tokens. | No match found. Python's default JSON parser accepts this extension. |
 | Verbose output aborts | `mavlogdump.py --verbose` exits 1 with `TypeError` for both `TRAJECTORY_REPRESENTATION_WAYPOINTS` and `TRAJECTORY_REPRESENTATION_BEZIER`. The source build also fails on `FOLLOW_TARGET` and `ESC_INFO`. Normal output succeeds for all these fixtures. | No match found |
 | First sample discarded | A single `SCALED_PRESSURE` record produces no output under `--reduce-rate 10`; without the option it prints once. | [Reported; PR #1276](https://github.com/ArduPilot/pymavlink/pull/1276), related [#1033](https://github.com/ArduPilot/pymavlink/issues/1033) |
 | Unknown values converted into measurements | GPX export turns `GPS_RAW_INT.vel` and `cog` of 65535 (unknown) into 655.35 m/s and 655.35°. A control of 1234 and 9000 becomes 12.34 m/s and 90°. | Related: [PR #1346](https://github.com/ArduPilot/pymavlink/pull/1346) handles unknown values but proposes writing zero for GPX. |
