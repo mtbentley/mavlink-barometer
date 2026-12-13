@@ -1,0 +1,90 @@
+# MAVLink telemetry: upstream behavior checks
+
+The most consequential result for log analysis: **a clean, ten-packet log reported 95.49% packet loss**. Both readers returned every packet in order. The difference was in the reader's accounting, not the network.
+
+These are synthetic, local tests, not flight observations. They exercise upstream software directly, without this project's encoder. They do not establish code provenance. **No match found** means a search of public upstream issues, PRs and relevant history found no exact report. It is not a claim of discovery. **Related** means a discussion or proposed change overlaps the finding; it does not necessarily fix it. No issues were filed as part of these checks.
+
+## Reproduce
+
+Linux, Python 3.11+, in a fresh virtual environment. Use a non-UTC timezone to expose GPX timestamp errors. The runner creates temporary logs, runs the CLI tools, and uses loopback UDP only. It prints observations rather than requiring old bugs to persist. A successful exit means the probes ran; inspect the output for discrepancies.
+
+```sh
+python3 -m venv .venv-probes
+. .venv-probes/bin/activate
+python -m pip install 'pymavlink==2.4.50' lxml
+export MAVLINK20=1 MAVLINK_DIALECT=common TZ=America/New_York
+python verify_pymavlink.py
+```
+
+For the source comparison use the same environment, substituting the following for the final command. `--tools` selects the matching CLI directory; `PYTHONPATH` selects the library. Run from the repository root. The XML and generator are pinned independently.
+
+```sh
+work=$(mktemp -d)
+git clone -q https://github.com/ArduPilot/pymavlink.git "$work/pymavlink"
+git -C "$work/pymavlink" checkout -q d49cee2f182ae3e95d263ca295bb7736501d08db
+git clone -q https://github.com/mavlink/mavlink.git "$work/mavlink"
+git -C "$work/mavlink" checkout -q 8cd1fd9bf2d1d4cbe2e8a1db6e4f8062faef7212
+export PYTHONPATH="$work"
+python - "$work" <<'PY'
+import sys
+from pathlib import Path
+from pymavlink.generator import mavgen
+root = Path(sys.argv[1])
+out = root / 'pymavlink/dialects/v20/common.py'
+out.parent.mkdir(parents=True, exist_ok=True)
+opts = mavgen.Opts(str(out), wire_protocol='2.0', language='Python3', validate=False)
+if not mavgen.mavgen(opts, [str(root / 'mavlink/message_definitions/v1.0/common.xml')]):
+    raise SystemExit('generation failed')
+PY
+python verify_pymavlink.py --tools "$work/pymavlink/tools"
+unset PYTHONPATH
+```
+
+Unless noted, results below reproduced on both [pymavlink 2.4.50](https://pypi.org/project/pymavlink/2.4.50/) with its bundled dialect and [d49cee2](https://github.com/ArduPilot/pymavlink/tree/d49cee2f182ae3e95d263ca295bb7736501d08db) with [common.xml](https://github.com/mavlink/mavlink/tree/8cd1fd9bf2d1d4cbe2e8a1db6e4f8062faef7212/message_definitions/v1.0). The two dialects contain different metadata, so a difference is not by itself evidence of a code regression.
+
+## Log reading and recording
+
+[`readers()`](verify_pymavlink.py) writes alternating `ATTITUDE` and `SCALED_PRESSURE` packets from one source. Sequence numbers start at zero and wrap normally. It compares the default indexed `.tlog` reader (`mavmmaplog`) with `mavlogfile` reading the same bytes sequentially. Each filter experiment opens a fresh reader.
+
+| Finding | Observation and control | Upstream status |
+|---|---|---|
+| Phantom packet loss | Before the first user read, the indexed reader already counts two packets. After 10 it reports 12 received and 254 lost. After 260 it reports 262 received and 254 lost (49.22%). The sequential reader reports 10 or 260 received and zero lost. | No match found |
+| Future data affects conditions | `SCALED_PRESSURE.press_abs > 1000` matches `ATTITUDE` sequence 0, before the first pressure reading. Sequential reading first matches pressure at sequence 1. | No match found |
+| Changing filters skips or repeats messages | Asking for attitude then pressure returns sequences 0 and 9 instead of 0 and 1. An unfiltered read followed by an attitude filter returns 0 twice instead of 0 and 2. | No match found |
+| Empty UDP recording | `setup_logfile_raw()` and `setup_logfile()` produce zero bytes after three successful UDP reads, even after closing both files. The file-reader control writes 78 and 102 bytes respectively. | [Open #419](https://github.com/ArduPilot/pymavlink/issues/419) reports the timestamped case; raw logging shares the same path. |
+| Local send failure counted as success | A valid loopback send delivers 26 bytes. A send to port 0 returns normally with the same one-packet, 26-byte increment, despite `sendto` on that socket returning `EINVAL` directly. Also observed separately with `ENETUNREACH` in a loopback-only namespace. This concerns local submission, not guaranteed UDP delivery. | No match found; counters may measure attempts, but the caller gets no failure indication. |
+
+[Building the index](https://github.com/ArduPilot/pymavlink/blob/d49cee2f182ae3e95d263ca295bb7736501d08db/mavutil.py#L1593-L1606) reads the first packet of each type through the ordinary receive path. Rewinding the file does not undo those updates. The ordering problem is separate: [`skip_to_type`](https://github.com/ArduPilot/pymavlink/blob/d49cee2f182ae3e95d263ca295bb7736501d08db/mavutil.py#L1657-L1705) builds its list on the first filtered call. The [UDP override](https://github.com/ArduPilot/pymavlink/blob/d49cee2f182ae3e95d263ca295bb7736501d08db/mavutil.py#L1041-L1080) skips the base reader's logging and suppresses socket errors on write.
+
+## Export and inspection tools
+
+| Finding | Reproduction and result | Upstream status |
+|---|---|---|
+| CSV column shift | `mavlogdump.py --format csv --types STATUSTEXT` produces five header columns. Python's CSV reader sees five values for `pressure OK` but six for `pressure, OK`. The text is not quoted. | No match found. [#1350](https://github.com/ArduPilot/pymavlink/pull/1350) concerns the tab alias, not quoting. |
+| Verbose output aborts | `mavlogdump.py --verbose` exits 1 with `TypeError` for both `TRAJECTORY_REPRESENTATION_WAYPOINTS` and `TRAJECTORY_REPRESENTATION_BEZIER`. The source build also fails on `FOLLOW_TARGET` and `ESC_INFO`. Normal output succeeds for all these fixtures. | No match found |
+| First sample discarded | A single `SCALED_PRESSURE` record produces no output under `--reduce-rate 10`; without the option it prints once. | [Reported; PR #1276](https://github.com/ArduPilot/pymavlink/pull/1276), related [#1033](https://github.com/ArduPilot/pymavlink/issues/1033) |
+| Unknown values converted into measurements | GPX export turns `GPS_RAW_INT.vel` and `cog` of 65535 (unknown) into 655.35 m/s and 655.35°. A control of 1234 and 9000 becomes 12.34 m/s and 90°. | Related: [PR #1346](https://github.com/ArduPilot/pymavlink/pull/1346) handles unknown values but proposes writing zero for GPX. |
+| False time in air | `mavflighttime.py` reports one second in air at a fixed position with three 3D fixes and speeds `[0, unknown, 0]`, versus zero seconds for `[0, 0, 0]`. | Related: [PR #1346](https://github.com/ArduPilot/pymavlink/pull/1346) proposes skipping unknown speed. |
+| Valid points dropped | GPX export retains four of six input points. It drops both a 3D fix at latitude 0, longitude 30 and one at latitude 51.5, longitude 0. Neither is `(0, 0)`. | No match found |
+| Incorrect fix and course | GPX output labels a 2D fix `3d`. For `GLOBAL_POSITION_INT` moving east at 5 m/s with yaw north, it writes heading 0° as course instead of 90°. | No match found |
+| Local time labeled UTC | Unix second 1700000000 in New York exports as `17:13:20Z` in 2.4.50 and correctly as `22:13:20Z` in the source build. | [Fixed by #1351](https://github.com/ArduPilot/pymavlink/pull/1351) |
+
+The [verbose formatter](https://github.com/ArduPilot/pymavlink/blob/d49cee2f182ae3e95d263ca295bb7736501d08db/mavutil.py#L2880-L2930) uses scalar angle conversion or hex formatting on lists. The probe tries one encodable fixture per message type, then runs each failing case through the actual CLI: 2 of 210 types failed on the release, 4 of 235 on the source build. Fixtures test field shapes, not physical realism. See also [CSV output](https://github.com/ArduPilot/pymavlink/blob/d49cee2f182ae3e95d263ca295bb7736501d08db/tools/mavlogdump.py#L321-L330) and [GPX conversion](https://github.com/ArduPilot/pymavlink/blob/d49cee2f182ae3e95d263ca295bb7736501d08db/tools/mavtogpx.py#L26-L113).
+
+## Analysis helpers and code generation
+
+These are not failures of the underlying wire format. The helpers do not always specify the accepted message types.
+
+| Finding | Reproduction and result | Upstream status |
+|---|---|---|
+| IMU units | At zero rotation, equivalent `SCALED_IMU` and `HIGHRES_IMU` inputs yield Z acceleration −9.81 vs −0.0962 and X gyro 57.296 vs 0.0573. [The helpers](https://github.com/ArduPilot/pymavlink/blob/d49cee2f182ae3e95d263ca295bb7736501d08db/mavextra.py#L750-L766) apply milli-g and milliradian scaling even to SI inputs. | No match found; `HIGHRES_IMU` support is not explicit. |
+| Coordinate scale | `distance_two` gives 111.19 m for `GPS_RAW_INT` points 0.001° apart but 8,895,594 m for equivalent `GLOBAL_POSITION_INT` points. Both use degrees × 10⁷. | [Already noted in review of #1374](https://github.com/ArduPilot/pymavlink/pull/1374#issuecomment-7618933583), not the vertical-distance fix itself. |
+| Undefined airspeed ratio | Calling [`airspeed_ratio`](https://github.com/ArduPilot/pymavlink/blob/d49cee2f182ae3e95d263ca295bb7736501d08db/mavextra.py#L670-L676) with a decoded `VFR_HUD` raises `NameError: name 'ratio' is not defined`. | No match found |
+| Single-element numeric arrays | Validated custom XML with `uint16_t[1]` or `float[1]` packs a sequence, decodes a scalar and raises `TypeError` on repack. Scalar `uint16_t` and `uint16_t[2]` round-trip. [Decode logic](https://github.com/ArduPilot/pymavlink/blob/d49cee2f182ae3e95d263ca295bb7736501d08db/generator/mavgen_python.py#L1177-L1192) treats length one as scalar. | No match found; custom-dialect edge case. |
+
+## Previously reported C SDK and QGroundControl behavior
+
+Run `python verify_rollover.py` separately with Git, a C compiler, a C++11 compiler, network access and an executable `TMPDIR`. This runs the actual C parser and extracted, hash-checked QGC counter arithmetic, not the GUI.
+
+- [C SDK 02611a3](https://github.com/mavlink/c_library_v2/blob/02611a3425372d1e52b6de2b51036048ea3d6ec1/mavlink_helpers.h#L1033-L1058): `mavlink_parse_char` output status reports the next expected sequence, not the last received as the [field comment](https://github.com/mavlink/c_library_v2/blob/02611a3425372d1e52b6de2b51036048ea3d6ec1/mavlink_types.h#L245-L248) suggests. `packet_rx_drop_count` reports parser errors, not missing sequence numbers. Both discussed in [#36](https://github.com/mavlink/mavlink/issues/36#issuecomment-62792161); see also [#277](https://github.com/ArduPilot/pymavlink/issues/277). Treat this as an API documentation discrepancy.
+- QGC 4.4.5: receiving 254 then 0 with 255 removed counts zero losses instead of one. [Fixed in #12911](https://github.com/mavlink/qgroundcontrol/pull/12911). The newer pinned calculation counts correctly in all six cases, including clean wrap and multi-packet gaps.

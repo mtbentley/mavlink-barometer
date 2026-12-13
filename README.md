@@ -30,6 +30,8 @@ Use case-sensitive XML names, space-separated `field=value` assignments, raw XML
 
 ### Integration tests
 
+[Upstream findings and reproductions](FINDINGS.md) cover SDK, telemetry log and export behavior, with links to prior reports and fixes.
+
 Linux host, Python 3.11+, Git, C compiler, `ip`, and `unshare` with unprivileged user/network namespaces. Use an executable `TMPDIR` and build tree. The sender itself needs none of the host test tools.
 
 - `python3 verify_stream.py` uses `qemu-aarch64` and pinned MAVLink XML/C sources to compare the ARM sender's output for every common message. It tests invalid records and uses `pymavlink` to check a custom message against matching and incompatible base definitions. Stock QGC is not tested with the custom dialect.

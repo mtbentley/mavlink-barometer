@@ -1,0 +1,203 @@
+"""Print observed pymavlink behavior on standard messages, not expected failures.
+
+Run with MAVLINK20=1 MAVLINK_DIALECT=common. UDP probes use loopback only.
+Uses the imported pymavlink package and the matching directory of CLI scripts.
+"""
+import argparse
+from contextlib import closing
+import csv
+import io
+from pathlib import Path
+import runpy
+import socket
+import struct
+import subprocess as sp
+import sys
+import tempfile
+import xml.etree.ElementTree as ET
+
+from pymavlink import mavextra, mavutil
+from pymavlink.generator import mavgen
+
+
+link = mavutil.mavlink.MAVLink(None, srcSystem=42, srcComponent=1)
+
+
+def log(path, messages):
+    with path.open('wb') as f:
+        for i, msg in enumerate(messages):
+            link.seq = i % 256
+            f.write(struct.pack('>Q', 1700000000000000 + i * 1000000))
+            f.write(msg.pack(link))
+
+
+def decoded(msg):
+    return link.decode(bytearray(msg.pack(link)))
+
+
+def attitude(i):
+    return link.attitude_encode(i * 1000, 0, 0, 0, 1, 0, 0)
+
+
+def pressure(i):
+    return link.scaled_pressure_encode(i * 1000, 1013.25, 0, 2000)
+
+
+def gps(i, lat=515000000, lon=-1200000, fix=3, speed=0, course=0):
+    return link.gps_raw_int_encode(i * 1000000, fix, lat, lon, 50000, 100, 100, speed, course, 12)
+
+
+def readers(root):
+    for n in (10, 260):
+        path = root / 'clean.tlog'
+        log(path, (pressure(i) if i % 2 else attitude(i) for i in range(n)))
+        for reader in (mavutil.mavlogfile, mavutil.mavlink_connection):
+            with closing(reader(str(path))) as r:
+                initial = r.mav_count
+                seqs = [m.get_seq() for m in iter(r.recv_match, None)]
+                if seqs != [i % 256 for i in range(n)]:
+                    raise AssertionError('fixture did not read back in order')
+                print(type(r).__name__, n, 'initial/count/lost/loss%:', initial, r.mav_count,
+                      r.mav_loss, round(r.packet_loss(), 3))
+            if n == 10:
+                for first, second in [('ATTITUDE', 'SCALED_PRESSURE'), (None, 'ATTITUDE')]:
+                    with closing(reader(str(path))) as r:
+                        print(first, second, [r.recv_match(type=t).get_seq() for t in (first, second)])
+                with closing(reader(str(path))) as r:
+                    hit = r.recv_match(condition='SCALED_PRESSURE.press_abs > 1000')
+                    print('first pressure condition match:', hit.get_type(), hit.get_seq())
+
+
+def helpers():
+    att = decoded(attitude(0))
+    scaled = link.scaled_imu_encode(1000, 0, 0, -1000, 1000, 0, 0, 0, 0, 0)
+    high = link.highres_imu_encode(1000000, 0, 0, -9.80665, 1, 0, 0, 0, 0, 0, 1013.25, 0, 20, 20, 8191)
+    for msg in (decoded(scaled), decoded(high)):
+        print(msg.get_type(), 'accel Z, gyro X:', mavextra.earth_accel(msg, att).z,
+              mavextra.earth_gyro(msg, att).x)
+    for points in ([gps(0, lat=x) for x in (515000000, 515010000)],
+                   [link.global_position_int_encode(0, x, -1200000, 50000, 0, 0, 0, 0, 0)
+                    for x in (515000000, 515010000)]):
+        print(points[0].get_type(), 'distance (m):', mavextra.distance_two(*map(decoded, points)))
+    try:
+        print('airspeed ratio:', mavextra.airspeed_ratio(decoded(link.vfr_hud_encode(15, 12, 45, 10, 3, 0))))
+    except NameError as error:
+        print('airspeed_ratio:', error)
+
+
+def tools(root, scripts):
+    def run(name, path, *args, check=True):
+        return sp.run([sys.executable, scripts / (name + '.py'), *args, path], capture_output=True,
+                      text=True, check=check, timeout=15)
+
+    path = root / 'sample.tlog'
+    for text in [b'pressure OK', b'pressure, OK']:
+        log(path, [link.statustext_encode(6, text)])
+        result = run('mavlogdump', path, '--types', 'STATUSTEXT', '--format', 'csv')
+        header, row = list(csv.reader(io.StringIO(result.stdout)))[-2:]
+        print('CSV', text, 'header/data columns:', len(header), len(row), row)
+    log(path, [pressure(0)])
+    for opts in ([], ['--reduce-rate', '10']):
+        dump = run('mavlogdump', path, *opts)
+        print('single sample', opts, 'emitted:', dump.stdout.count('SCALED_PRESSURE'))
+
+    # Exercise legal field shapes, not necessarily meaningful physical readings.
+    failures = 0
+    for cls in mavutil.mavlink.mavlink_map.values():
+        values = []
+        for name, kind in zip(cls.fieldnames, cls.fieldtypes, strict=True):
+            count = cls.array_lengths[cls.ordered_fieldnames.index(name)]
+            values.append(b'a' if kind == 'char' else [1] * count if count else 1)
+        msg = decoded(cls(*values))
+        try:
+            mavutil.dump_message_verbose(io.StringIO(), msg)
+        except TypeError:
+            log(path, [msg])
+            run('mavlogdump', path)
+            verbose = run('mavlogdump', path, '--verbose', check=False)
+            print(msg.get_type(), 'verbose exit:', verbose.returncode, verbose.stderr.splitlines()[-1:])
+            failures += 1
+    print('formatter errors / types:', failures, len(mavutil.mavlink.mavlink_map))
+
+    log(path, [gps(0, speed=1234, course=9000), gps(1, fix=2, speed=65535, course=65535),
+               gps(2, lon=0), gps(3, lat=0, lon=300000000), gps(4),
+               link.global_position_int_encode(5000, 515400000, -1200000, 50000, 0, 0, 500, 0, 0)])
+    run('mavtogpx', path)
+    for pt in ET.parse(str(path) + '.gpx').findall('.//{*}trkpt'):
+        print('GPX:', pt.attrib, {v.tag.split('}')[-1]: v.text for v in pt})
+    for speed in (0, 65535):
+        log(path, [gps(0), gps(1, speed=speed), gps(2)])
+        print('stationary, middle speed', speed, run('mavflighttime', path).stdout.splitlines()[-2:])
+
+
+def transport(root):
+    frames = []
+    for i in range(3):
+        link.seq = i
+        frames.append(pressure(i).pack(link))
+    source = root / 'input.tlog'
+    log(source, map(pressure, range(3)))
+    raw, timestamped = root / 'raw.bin', root / 'record.tlog'
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as tx:
+        tx.bind(('127.0.0.1', 0))
+        for udp in (False, True):
+            reader = (mavutil.mavlink_connection('udpin:127.0.0.1:0') if udp
+                      else mavutil.mavlogfile(str(source)))
+            with closing(reader) as r:
+                r.setup_logfile(str(timestamped))
+                r.setup_logfile_raw(str(raw))
+                with r.logfile, r.logfile_raw:
+                    if udp:
+                        for frame in frames:
+                            tx.sendto(frame, r.port.getsockname())
+                    seqs = [r.recv_match(blocking=True, timeout=1).get_seq() for _ in frames]
+                print(type(r).__name__, seqs, 'raw/timestamped bytes:', raw.stat().st_size,
+                      timestamped.stat().st_size)
+        tx.settimeout(1)
+        for port in (tx.getsockname()[1], 0):
+            dest = ('127.0.0.1', port)
+            with closing(mavutil.mavlink_connection(f'udpout:127.0.0.1:{port}')) as out:
+                out.mav.send(pressure(1))
+                print('port', port, 'sent counters:', out.mav.total_packets_sent, out.mav.total_bytes_sent)
+                if port:
+                    print('received bytes:', len(tx.recv(512)))
+                else:
+                    try:
+                        out.port.sendto(frames[1], dest)
+                    except OSError as error:
+                        print('same socket direct send:', error)
+
+
+def arrays(root):
+    xml, py = root / 'sensor.xml', root / 'sensor.py'
+    for kind, value in [('uint16_t', 123), ('uint16_t[1]', [123]), ('uint16_t[2]', [123, 456]),
+                        ('float[1]', [1.25])]:
+        xml.write_text(f'''<mavlink><messages><message id="42000" name="SAMPLE">
+<description>Example sensor reading.</description>
+<field type="{kind}" name="samples">Readings</field>
+</message></messages></mavlink>''')
+        opts = mavgen.Opts(str(py), wire_protocol='2.0', language='Python3', validate=True)
+        if not mavgen.mavgen(opts, [str(xml)]):
+            raise RuntimeError('generation failed')
+        module = runpy.run_path(str(py))
+        m = module['MAVLink'](None, srcSystem=42, srcComponent=191)
+        frame = module['MAVLink_sample_message'](value).pack(m)
+        msg = m.decode(bytearray(frame))
+        try:
+            print(kind, value, msg.samples, 'repacked:', msg.pack(m) == frame)
+        except TypeError as error:
+            print(kind, value, msg.samples, 'repack error:', error)
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--tools', type=Path, default=Path(sys.executable).parent)
+    args = parser.parse_args()
+    print(mavutil.__file__)
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        readers(root)
+        helpers()
+        tools(root, args.tools)
+        transport(root)
+        arrays(root)
