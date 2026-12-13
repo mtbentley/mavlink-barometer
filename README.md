@@ -1,6 +1,7 @@
 # MAVLink barometer
 
-**Demo only.** Built for a [programming challenge on Bluesky](https://bsky.app/profile/mightyapollo.bsky.social/post/3n4iosbvkv22j). Tested on localhost, not on a drone. Don’t use it for flight or production telemetry.
+> [!WARNING]
+> **Demo only.** This code has never been tested or used on a real vehicle. Do not use it for flight or production telemetry.
 
 ## Query a QGroundControl `.tlog` directly in SQLite
 
