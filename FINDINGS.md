@@ -1,5 +1,7 @@
 # MAVLink telemetry: upstream behavior checks
 
+This document is dedicated to the public domain under [CC0 1.0 Universal](https://creativecommons.org/publicdomain/zero/1.0/). This dedication does not cover the repository’s code or third-party material.
+
 The most consequential result for log analysis: **a clean, ten-packet log reported 95.49% packet loss**. Both readers returned every packet in order. The difference was in the reader's accounting, not the network.
 
 These are synthetic, local tests, not flight observations. They exercise upstream software directly, without this project's encoder. They do not establish code provenance. **No match found** means a search of public upstream issues, PRs and relevant history found no exact report. It is not a claim of discovery. **Related** means a discussion or proposed change overlaps the finding; it does not necessarily fix it. No issues were filed as part of these checks.
