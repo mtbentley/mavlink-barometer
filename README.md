@@ -4,18 +4,25 @@
 
 ## NXP FRDM-K64F (bare metal, emulated)
 
-The Cortex-M4F firmware bridges serial samples to MAVLink 2 on UART0. No vendor SDK, OS, libc or external startup code. Build with Python 3, Clang, LLD and `llvm-objcopy`. The test needs Renode (tested with 1.17.1; downloads an SVD on first run) and `pymavlink` on the host only.
+Two Cortex-M4F images send MAVLink 2 on UART0. Neither uses a vendor SDK, OS, libc or external startup code. Build with Python 3 and either Clang/LLD with `llvm-objcopy` or the Arm GNU Toolchain. Host tests use `pymavlink`, `pyelftools`, Unicorn 2.1 and Renode 1.17.1 (downloads an SVD on first run).
 
 ```sh
 sh k64/build.sh path/to/common.xml
+K64_CC=arm-none-eabi-gcc sh k64/build.sh path/to/common.xml
+python3 verify_k64_elf.py build/k64/*.elf build/k64-gcc/*.elf
+python3 verify_k64_cpu.py build/k64 build/k64-gcc
 python3 verify_k64.py
+python3 verify_qgc.py --k64 --inspector build/k64/inspector.png
 ```
 
-Send one line per second at nominal 115200 8N1, e.g. `101325 -432` followed by CR or LF (integer Pa and signed centidegrees Celsius). Wait for both binary replies before sending more: `HEARTBEAT` and `SCALED_PRESSURE` from 42:191. This is a polled serial input, not an onboard sensor driver.
+- `sender.bin`: Send one line per second at nominal 115200 8N1, e.g. `101325 -432` followed by CR or LF (integer Pa and signed centidegrees Celsius). Wait for both binary replies before sending more: `HEARTBEAT` and `SCALED_PRESSURE` from 42:191.
+- `fxos.bin`: Reads the onboard FXOS8700CQ over I2C0 when INT2 signals fresh data, limiting `HEARTBEAT` and `SCALED_IMU` to one pair per second. This avoids continuously polling the sensor over I2C during magnetic conversion ([NXP erratum E2](https://www.nxp.com/docs/en/errata/FXOS8700CQER.pdf#page=2)). Acceleration and magnetic field use sensor axes, not a calibrated vehicle frame. Gyro fields are zero because this part has no gyro. Failed reads trigger reinitialization on the next interval.
 
 Hardware references: [K64P144M120SF5RM rev 2](https://www.pjrc.com/teensy/K64P144M120SF5RM.pdf), p. 250 (pins), §§12.2.11–12, 24.7, 25.5.1, 29.3.1 and 52.4.3 (gates, watchdog, reset clock, flash configuration, baud). The [board guide §11](https://media.distrelec.com/Web/Downloads/_t/ds/FRDM-K64F_eng_tds.pdf) calls the OpenSDA pins UART1; the MCU pin table maps PTB16/17 ALT3 to **UART0**. The firmware follows the pin table and sets the receive watermark to 1 explicitly (RM p. 1534; Renode starts at 0).
 
-Renode runs the ELF with SysTick set to the assumed reset clock, not the model's 120 MHz default. It checks UART data, timing and malformed input recovery, not physical routing, clock accuracy, watchdog, flash programming or real-time UART overruns. No physical board tested.
+Unicorn runs the flash binaries with test models for UART and I2C. It checks register writes, randomized frames, error recovery, sequence wrap and the SysTick handler across a seeded 32-bit wrap. UART pacing budgets instructions per 8N1 character; it is not cycle-accurate. The sensor model supplies raw register values, not physical measurements.
+
+Renode runs the Clang serial ELF with SysTick set to the assumed reset clock. The optional QGroundControl test replays those UART frames via isolated loopback and checks the Inspector (dependencies below). No physical board tested: clock accuracy, pins, watchdog timing, flash programming and electrical behavior remain unverified.
 
 ## Raspberry Pi sender (64-bit Linux, no libc)
 

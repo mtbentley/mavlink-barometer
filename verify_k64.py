@@ -9,7 +9,8 @@ from pymavlink.dialects.v20 import common
 HERE = Path(__file__).resolve().parent
 
 
-def main():
+def capture_uart():
+    """Return the validated UART frames without re-encoding them."""
     elf = (HERE / 'build/k64/sender.elf').resolve(strict=True)
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
@@ -60,7 +61,8 @@ quit
     if not 38 <= elapsed <= 42:
         raise AssertionError(f'expected 40 ms between samples, got {elapsed}')
     print('K64F UART: four valid frames, invalid and overlong records discarded, SysTick passed.')
+    return messages
 
 
 if __name__ == '__main__':
-    main()
+    capture_uart()

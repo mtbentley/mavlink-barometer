@@ -36,6 +36,66 @@ static void transmit(const uint8_t *bytes, size_t n) {
   }
 }
 
+static volatile uint32_t milliseconds;
+static void tick(void) { ++milliseconds; }
+
+static void heartbeat(uint8_t *seq) {
+  const m2_heartbeat msg = {
+      .f_type = 18, .f_autopilot = 8, .f_system_status = 4};
+  uint8_t frame[21];
+  transmit(frame,
+           m2_heartbeat_encode(frame, sizeof frame, (*seq)++, 42, 191, &msg));
+}
+
+#if ONBOARD
+#include "fxos.h"
+
+static void sensor_loop(void) __attribute__((noreturn));
+static void sensor_loop(void) {
+  uint8_t seq = 0;
+  uint32_t last_send = 0;
+  while (milliseconds < 5) // FXOS power-on before the first I2C transaction
+    __asm__ volatile("wfi");
+  for (;;) {
+    if (fxos_init()) {
+      uint32_t last_sample = milliseconds;
+      for (;;) {
+        __asm__ volatile("wfi");
+        if (!fxos_ready()) {
+          if (milliseconds - last_sample >= 1000)
+            break;
+          continue;
+        }
+        int16_t acc[3], mag[3];
+        if (!fxos_read(acc, mag))
+          break;
+        last_sample = milliseconds;
+        if (last_sample - last_send < 1000)
+          continue;
+        last_send = last_sample;
+        heartbeat(&seq);
+        // No gyroscope; temperature zero means unavailable in SCALED_IMU.
+        m2_scaled_imu imu;
+        imu.f_time_boot_ms = last_sample;
+        imu.f_xacc = acc[0];
+        imu.f_yacc = acc[1];
+        imu.f_zacc = acc[2];
+        imu.f_xgyro = imu.f_ygyro = imu.f_zgyro = 0;
+        imu.f_xmag = mag[0];
+        imu.f_ymag = mag[1];
+        imu.f_zmag = mag[2];
+        imu.f_temperature = 0;
+        uint8_t frame[36];
+        transmit(frame, m2_scaled_imu_encode(frame, sizeof frame, seq++, 42,
+                                             191, &imu));
+      }
+    }
+    uint32_t failed = milliseconds;
+    while (milliseconds - failed < 1000)
+      __asm__ volatile("wfi");
+  }
+}
+#else
 static bool number(const char **s, unsigned limit, unsigned *value) {
   const char *p = *s;
   unsigned n = 0;
@@ -51,9 +111,6 @@ static bool number(const char **s, unsigned limit, unsigned *value) {
   return true;
 }
 
-static volatile uint32_t milliseconds;
-static void tick(void) { ++milliseconds; }
-
 // One sample per line: whole pascals, space, signed centidegrees Celsius.
 static void sample(const char *line, uint8_t *seq) {
   unsigned pa, temperature;
@@ -63,18 +120,17 @@ static void sample(const char *line, uint8_t *seq) {
   line += negative;
   if (!number(&line, negative ? 32768 : 32767, &temperature) || *line)
     return;
-  const m2_heartbeat heartbeat = {
-      .f_type = 18, .f_autopilot = 8, .f_system_status = 4};
+  heartbeat(seq);
   const m2_scaled_pressure pressure = {
       .f_time_boot_ms = milliseconds,
       .f_press_abs = (float)pa / 100.0f,
       .f_temperature = negative ? -(int)temperature : (int)temperature};
   uint8_t frame[28];
-  transmit(frame, m2_heartbeat_encode(frame, sizeof frame, (*seq)++, 42, 191,
-                                      &heartbeat));
   transmit(frame, m2_scaled_pressure_encode(frame, sizeof frame, (*seq)++, 42,
                                             191, &pressure));
 }
+
+#endif
 
 static void run(void) __attribute__((noreturn, noinline));
 static void run(void) {
@@ -83,6 +139,9 @@ static void run(void) {
   REG32(0xe000e014) = (core_hz + 500) / 1000 - 1; // SysTick reload
   REG32(0xe000e018) = 0;
   REG32(0xe000e010) = 7; // processor clock, interrupt, enable
+#if ONBOARD
+  sensor_loop();
+#else
   char line[24];
   size_t used = 0;
   uint8_t seq = 0;
@@ -105,6 +164,7 @@ static void run(void) {
       line[used++] = c;
     }
   }
+#endif
 }
 
 void reset(void) {
