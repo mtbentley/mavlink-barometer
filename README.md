@@ -18,7 +18,14 @@ The test needs `qemu-system-aarch64` with `raspi3b` and `dps310`. It boots the r
 - With power off, connect a 3.3 V DPS310 breakout at address `0x77` to SDA1/GPIO2 (pin 3) and SCL1/GPIO3 (pin 5), 3.3 V (pin 1) and ground (pin 6). Use 3.3 V logic only.
 - Connect GPIO14/TXD0 (pin 8) to a 3.3 V USB-UART adapter's RX and join grounds. Leave the adapter power pin disconnected. Read at 115200 baud, 8N1. No console text is mixed into the stream.
 
-System ID defaults to 42 (`SYSTEM_ID=7 sh build_bare.sh ...` to change); component 191. The sender emits a companion heartbeat each second, plus `SCALED_PRESSURE` when a calibrated sample is available. `time_boot_ms` counts from firmware startup. This is not a flight controller.
+The sender emits a companion heartbeat each second, plus `SCALED_PRESSURE` when a calibrated sample is available. `time_boot_ms` counts from firmware startup. This is not a flight controller.
+
+All frames, including heartbeats during sensor failure, use system ID 42 and component ID 191 by default. To change either ID, use decimal 1–255 without leading zeros at build time and pass the same IDs to the verifier:
+
+```sh
+SYSTEM_ID=7 COMPONENT_ID=192 sh build_bare.sh path/to/common.xml
+python3 verify_bare.py --system-id 7 --component-id 192
+```
 
 ## Raspberry Pi sender (64-bit Linux, no libc)
 

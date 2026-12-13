@@ -20,7 +20,7 @@ def read_exact(pipe, count, deadline):
     return bytes(result)
 
 
-def verify(image, system, sensor):
+def verify(image, system, component, sensor):
     command = ['qemu-system-aarch64', '-M', 'raspi3b', '-display', 'none',
                '-monitor', 'none', '-serial', 'stdio', '-kernel', image]
     if sensor:
@@ -32,7 +32,7 @@ def verify(image, system, sensor):
             for seq in range(5 if sensor else 3):
                 header = read_exact(board.stdout, 10, deadline)
                 frame = header + read_exact(board.stdout, header[1] + 2, deadline)
-                if header[:1] != b'\xfd' or header[2:7] != bytes([0, 0, seq, system, 191]):
+                if header[:1] != b'\xfd' or header[2:7] != bytes([0, 0, seq, system, component]):
                     raise AssertionError(frame.hex())
                 msg = int.from_bytes(header[7:], 'little')
                 if msg == 0:
@@ -42,11 +42,11 @@ def verify(image, system, sensor):
                     if frame[10:-2] != bytes([0, 0, 0, 0, 18, 8, 0, state, 3]):
                         raise AssertionError(f'unexpected heartbeat: {frame.hex()}')
                 elif sensor and msg == 29:
-                    [(sysid, component, ms, pressure, diff, temp)] = samples(frame)
+                    [(sysid, compid, ms, pressure, diff, temp)] = samples(frame)
                     # QEMU's DPS310 factory coefficients and ADC values, 1x precision.
                     if abs(pressure - 929.463114) > 0.001 or diff != 0 or temp != 2474:
                         raise AssertionError((pressure, diff, temp))
-                    print(f'{sysid}:{component} {ms} ms {pressure:.3f} hPa {temp / 100:.2f} C')
+                    print(f'{sysid}:{compid} {ms} ms {pressure:.3f} hPa {temp / 100:.2f} C')
                     timestamps.append(ms)
                 else:
                     raise AssertionError(f'unexpected message {msg}')
@@ -63,6 +63,9 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--image', default='build/bare/kernel8.img')
     parser.add_argument('--system-id', type=int, default=42)
+    parser.add_argument('--component-id', type=int, default=191)
     args = parser.parse_args()
+    if not 1 <= args.system_id <= 255 or not 1 <= args.component_id <= 255:
+        parser.error('--system-id and --component-id must be 1..255')
     for attached in (True, False):
-        verify(args.image, args.system_id, attached)
+        verify(args.image, args.system_id, args.component_id, attached)

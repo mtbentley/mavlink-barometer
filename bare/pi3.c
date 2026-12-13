@@ -2,12 +2,14 @@
 #include "pi_messages.h"
 
 _Static_assert(SYSTEM_ID >= 1 && SYSTEM_ID <= 255, "invalid MAVLink system ID");
+_Static_assert(COMPONENT_ID >= 1 && COMPONENT_ID <= 255,
+               "invalid MAVLink component ID");
 #define REG(addr) (*(volatile uint32_t *)(uintptr_t)(addr))
 #define GPIO(offset) REG(0x3f200000 + (offset))
 #define UART(offset) REG(0x3f201000 + (offset))
 #define BSC(offset) REG(0x3f804000 + (offset))
 
-enum { COMPONENT = 191, DPS310 = 0x77 };
+enum { DPS310 = 0x77 };
 
 static uint64_t ticks(void) {
   uint64_t value;
@@ -163,12 +165,12 @@ void firmware(void) {
                                                  : configured ? 3
                                                               : 5};
     size_t n = m2_heartbeat_encode(frame, sizeof frame, seq++, SYSTEM_ID,
-                                   COMPONENT, &heartbeat);
+                                   COMPONENT_ID, &heartbeat);
     transmit(frame, n);
     if (valid) {
       pressure.f_time_boot_ms = (uint32_t)((ticks() - start) * 1000 / hz);
       n = m2_scaled_pressure_encode(frame, sizeof frame, seq++, SYSTEM_ID,
-                                    COMPONENT, &pressure);
+                                    COMPONENT_ID, &pressure);
       transmit(frame, n);
     }
     deadline += hz;
