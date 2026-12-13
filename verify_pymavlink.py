@@ -124,6 +124,47 @@ def caches(root):
                     print(type(reader).__name__, stage, 'cached key -> actual ID:', entries)
 
 
+def pressure_filters(root, run):
+    path = root / 'filters.tlog'
+    condition = 'SCALED_PRESSURE.press_abs > 1000'
+    beat = link.heartbeat_encode(2, 3, 1, 0, 4)
+
+    def sample(i, hpa):
+        return link.scaled_pressure_encode(i * 1000, hpa, 0, 2000)
+
+    def dump(types, *options):
+        result = run('mavlogdump', path, '--format', 'json', '--types', types, *options)
+        return [json.loads(line)['data'] for line in result.stdout.splitlines()]
+
+    log(path, [beat, sample(1, 990), attitude(2), sample(3, 1010), attitude(4),
+               sample(5, 990), attitude(6)])
+    for factory in (mavutil.mavlogfile, mavutil.mavlink_connection):
+        with closing(factory(str(path))) as reader:
+            matches = iter(lambda: reader.recv_match(type='ATTITUDE', condition=condition), None)
+            print(type(reader).__name__, 'matching attitude times:', [m.time_boot_ms for m in matches])
+    for types in ('ATTITUDE', 'ATTITUDE,SCALED_PRESSURE'):
+        rows = dump(types, '--condition', condition)
+        print(types, 'CLI matching attitude times:', [r['time_boot_ms'] for r in rows if 'roll' in r])
+
+    # Keep each sender's sequence contiguous. Only the order of the heartbeats changes.
+    a, b = (mavutil.mavlink.MAVLink(None, srcSystem=s, srcComponent=1) for s in (42, 43))
+    for first, second in ((a, b), (b, a)):
+        packets = [(first, beat), (second, beat), (a, sample(2, 990)), (b, sample(3, 1010)),
+                   (a, sample(4, 1010)), (b, sample(5, 990))]
+        with path.open('wb') as f:
+            for i, (sender, msg) in enumerate(packets):
+                sender.seq = i // 2
+                f.write(struct.pack('>Q', 1700000000000000 + i * 1000000))
+                f.write(msg.pack(sender))
+        with closing(mavutil.mavlink_connection(str(path))) as reader:
+            matches = iter(lambda: reader.recv_match(type='SCALED_PRESSURE', condition=condition), None)
+            print('first heartbeat:', first.srcSystem, 'system 43 API hPa:',
+                  [m.press_abs for m in matches if m.get_srcSystem() == 43])
+        for opts in ([], ['--condition', condition]):
+            rows = dump('SCALED_PRESSURE', '--source-system', '43', *opts)
+            print('system 43 CLI hPa:', opts, [r['press_abs'] for r in rows])
+
+
 def copy_links(root, run):
     source = root / 'link0.tlog'
     copied = root / 'copy.tlog'
@@ -264,6 +305,7 @@ def tools(root, scripts):
         return sp.run([sys.executable, scripts / (name + '.py'), *args, path], capture_output=True,
                       text=True, check=check, timeout=15)
 
+    pressure_filters(root, run)
     copy_links(root, run)
     path = root / 'sample.tlog'
     for wind_z in (0.0, float('nan')):

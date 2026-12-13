@@ -68,6 +68,23 @@ Unless noted, results below reproduced on both [pymavlink 2.4.50](https://pypi.o
 
 ## Log reading and recording
 
+### A pressure filter returns the wrong reading
+
+`pressure_filters()` writes two heartbeats, then four `SCALED_PRESSURE` readings in this order: system 42 at 990 hPa, 43 at 1010, 42 at 1010, 43 at 990. Run `mavlogdump.py --types SCALED_PRESSURE --source-system 43 --condition 'SCALED_PRESSURE.press_abs > 1000' filters.tlog`. Only the order of the two initial heartbeats changes between runs.
+
+| First heartbeat | System 43 without condition | System 43 with condition | Python `recv_match` with condition, then select 43 |
+|---|---|---|---|
+| 42 | 1010, 990 | **990** | 1010 |
+| 43 | 1010, 990 | 1010 | 1010 |
+
+The [CLI](https://github.com/ArduPilot/pymavlink/blob/d49cee2f182ae3e95d263ca295bb7736501d08db/tools/mavlogdump.py#L252-L256) evaluates the condition against `mlog.messages`, the cache for the system selected by the first vehicle heartbeat. `--source-system` filters the output but does not select the cache. [PR #1027](https://github.com/ArduPilot/pymavlink/pull/1027) fixed this distinction in the Python reader, not the CLI. No exact CLI report found. For this single-field test, export system 43 without the condition and filter its rows afterward.
+
+### Filtering by type can hide changes used by a condition
+
+In a single-system log, three pressure readings (990, 1010, 990 hPa) each precede an `ATTITUDE` record (at 2, 4, 6 seconds respectively). With the same condition as above, only the middle attitude qualifies. Sequential `mavlogfile.recv_match(type='ATTITUDE', condition=...)` returns it. The indexed reader and `mavlogdump.py --types ATTITUDE` return none. This uses one fixed filter throughout, and pressure is available before the first attitude.
+
+The [indexed reader](https://github.com/ArduPilot/pymavlink/blob/d49cee2f182ae3e95d263ca295bb7736501d08db/mavutil.py#L1657-L1705) skips later pressure updates because the [CLI requests only the output types](https://github.com/ArduPilot/pymavlink/blob/d49cee2f182ae3e95d263ca295bb7736501d08db/tools/mavlogdump.py#L197-L221). Asking for `--types ATTITUDE,SCALED_PRESSURE` restores the 4-second attitude; discard pressure rows afterward. No matching upstream report found.
+
 ### Copying a log changes which link delivered its packets
 
 **No matching report found.** `copy_links()` creates 100 consecutive `SCALED_PRESSURE` records at 10 ms intervals, starting at Unix microsecond 1700000000000000. All have link ID 0. It compares the original to the output of `mavlogdump.py --quiet --output copy.tlog link0.tlog`, then runs `mavlogdump.py --link 0` on each.
