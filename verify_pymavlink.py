@@ -171,11 +171,17 @@ def helpers():
         print('airspeed_ratio:', error)
 
 
-def fixture(cls):
+def fixture(cls, distinct=False):
     values = []
     for name, kind in zip(cls.fieldnames, cls.fieldtypes, strict=True):
         count = cls.array_lengths[cls.ordered_fieldnames.index(name)]
-        values.append(b'a' if kind == 'char' else [1] * count if count else 1)
+        value = len(values) + 1 if distinct else 1
+        if kind == 'char':
+            values.append(b'a')
+        elif count:
+            values.append(list(range(value, value + count)) if distinct else [1] * count)
+        else:
+            values.append(value)
     return cls(*values)
 
 
@@ -219,6 +225,26 @@ def battery(**extensions):
 
 
 def round_trips():
+    for dialect in (v1, mavutil.mavlink):
+        codec = dialect.MAVLink(None, srcSystem=42, srcComponent=1)
+        mismatches = []
+        for cls in dialect.mavlink_map.values():
+            msg = fixture(cls, distinct=True)
+            frame = msg.pack(codec)
+            received = codec.decode(bytearray(frame))
+            if received.to_dict() != msg.to_dict() or received.pack(codec) != frame:
+                mismatches.append(cls.msgname)
+        print('wire round trips:', dialect.WIRE_PROTOCOL_VERSION, len(dialect.mavlink_map),
+              'mismatches:', mismatches)
+
+    for text in ('20 C', '20 °C'):
+        frame = link.statustext_encode(6, text.encode()).pack(link)
+        received = link.decode(bytearray(frame))
+        exported = json.loads(received.to_json())['text']
+        rebuilt = link.statustext_encode(6, exported.encode()).pack(link)
+        print('UTF-8 input/decoded/JSON:', text, received.text, exported,
+              'identical direct/JSON repack:', received.pack(link) == frame, rebuilt == frame)
+
     status = decoded(link.statustext_encode(6, b'original'))
     status.text = 'updated'
     status.severity = 4
@@ -351,7 +377,8 @@ def enum_descriptions(root):
 def arrays(root):
     xml, py = root / 'sensor.xml', root / 'sensor.py'
     for kind, value in [('uint16_t', 123), ('uint16_t[1]', [123]), ('uint16_t[2]', [123, 456]),
-                        ('float[1]', [1.25])]:
+                        ('float[1]', [1.25]), ('char', b'C'), ('char', b'\0'),
+                        ('char[1]', b'\0')]:
         xml.write_text(f'''<mavlink><messages><message id="42000" name="SAMPLE">
 <description>Example sensor reading.</description>
 <field type="{kind}" name="samples">Readings</field>
@@ -365,7 +392,7 @@ def arrays(root):
         msg = m.decode(bytearray(frame))
         try:
             print(kind, value, msg.samples, 'repacked:', msg.pack(m) == frame)
-        except TypeError as error:
+        except (TypeError, struct.error) as error:
             print(kind, value, msg.samples, 'repack error:', error)
 
 
