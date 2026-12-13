@@ -47,7 +47,7 @@ def running(command, **kwargs):
                 process.kill()
 
 
-def check_inspector(env, screenshot, replay=None):
+def check_inspector(env, screenshot, replay=None, component=191):
     # QGC 4.4.5, English, 1400x800 at 96 DPI. Wait for each control to be
     # rendered before clicking: the Analyze Tools page loads asynchronously.
     def click(x, y):
@@ -77,7 +77,7 @@ def check_inspector(env, screenshot, replay=None):
         return (any(row[:3] == ('Message:', 'SCALED_PRESSURE', '(29)') for row in rows)
                 and any(len(row) == 2 and row[0] == 'Count:' and row[1].isdigit()
                         and int(row[1]) >= 2 for row in rows)
-                and {('Component:', '191'), ('press_abs', pressure),
+                and {('Component:', str(component)), ('press_abs', pressure),
                      ('press_diff', '0'), ('temperature', temperature)} <= rows)
 
     click(24, 22)  # Select Tool
@@ -103,12 +103,14 @@ def check_inspector(env, screenshot, replay=None):
 
 def check_k64(messages, sender, listener, env, screenshot):
     heartbeat = messages[0]
+    source = f'{heartbeat.get_srcSystem()}:{heartbeat.get_srcComponent()}'
+    expected_heartbeat = f'{source} HEARTBEAT'.encode()
     # Repeat only the captured heartbeat until QGC and the listener are ready.
     deadline = time.monotonic() + 25
     while time.monotonic() < deadline:
         sender.sendto(heartbeat.get_msgbuf(), INPUT)
         if select.select([listener.stderr], [], [], 0.25)[0]:
-            if listener.stderr.readline().strip() == b'42:191 HEARTBEAT':
+            if listener.stderr.readline().strip() == expected_heartbeat:
                 break
     else:
         raise TimeoutError('No K64F heartbeat forwarded by QGC')
@@ -120,14 +122,14 @@ def check_k64(messages, sender, listener, env, screenshot):
         if not select.select([listener.stdout], [], [], 3)[0]:
             raise TimeoutError('Missing K64F pressure sample')
         output = listener.stdout.readline().decode().strip()
-        expected = (f'42:191 {msg.time_boot_ms} ms  abs={msg.press_abs:.2f} hPa  '
+        expected = (f'{source} {msg.time_boot_ms} ms  abs={msg.press_abs:.2f} hPa  '
                     f'diff=0.00 hPa  temp={msg.temperature / 100:.2f} C')
         if output != expected:
             raise AssertionError(f'{output!r} != {expected!r}')
         print('K64F via QGC:', output, flush=True)
 
     if screenshot:
-        check_inspector(env, screenshot, replay)
+        check_inspector(env, screenshot, replay, component=heartbeat.get_srcComponent())
     else:
         replay(0)
         replay(1)

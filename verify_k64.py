@@ -1,5 +1,7 @@
 """Run the bare-metal ELF on Renode's K6xF model and decode its UART bytes."""
+import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 
@@ -7,6 +9,17 @@ from pymavlink.dialects.v20 import common
 
 
 HERE = Path(__file__).resolve().parent
+
+
+def _source_id(name, default):
+    value = os.environ.get(name, default)
+    if not re.fullmatch(r'[1-9][0-9]{0,2}', value) or int(value) > 255:
+        raise ValueError(f'{name} must be a decimal integer from 1 to 255 without leading zeros')
+    return int(value)
+
+
+SYSTEM_ID = _source_id('SYSTEM_ID', '42')
+COMPONENT_ID = _source_id('COMPONENT_ID', '191')
 
 
 def capture_uart():
@@ -46,7 +59,7 @@ quit
     if len(messages) != 4 or sum(len(m.get_msgbuf()) for m in messages) != len(data):
         raise AssertionError(f'unexpected UART stream: {data.hex()}')
     for i, msg in enumerate(messages):
-        if (msg.get_srcSystem(), msg.get_srcComponent(), msg.get_seq()) != (42, 191, i):
+        if (msg.get_srcSystem(), msg.get_srcComponent(), msg.get_seq()) != (SYSTEM_ID, COMPONENT_ID, i):
             raise AssertionError(msg.get_header())
         if i % 2 == 0:
             if msg.get_type() != 'HEARTBEAT' or (msg.type, msg.autopilot, msg.system_status) != (18, 8, 4):

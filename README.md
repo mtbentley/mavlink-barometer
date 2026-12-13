@@ -15,7 +15,9 @@ python3 verify_k64.py
 python3 verify_qgc.py --k64 --inspector build/k64/inspector.png
 ```
 
-- `sender.bin`: Send one line per second at nominal 115200 8N1, e.g. `101325 -432` followed by CR or LF (integer Pa and signed centidegrees Celsius). Wait for both binary replies before sending more: `HEARTBEAT` and `SCALED_PRESSURE` from 42:191.
+Both images use source `42:191` by default for heartbeats and sensor data. To change it, run e.g. `export SYSTEM_ID=17 COMPONENT_ID=200` before the builds and keep the same settings for the CPU, Renode and QGC replay checks. Each ID must be decimal 1–255 without leading zeros.
+
+- `sender.bin`: Send one line per second at nominal 115200 8N1, e.g. `101325 -432` followed by CR or LF (integer Pa and signed centidegrees Celsius). Wait for both binary replies before sending more: `HEARTBEAT` and `SCALED_PRESSURE`.
 - `fxos.bin`: Reads the onboard FXOS8700CQ over I2C0 when INT2 signals fresh data, limiting `HEARTBEAT` and `SCALED_IMU` to one pair per second. This avoids continuously polling the sensor over I2C during magnetic conversion ([NXP erratum E2](https://www.nxp.com/docs/en/errata/FXOS8700CQER.pdf#page=2)). Acceleration and magnetic field use sensor axes, not a calibrated vehicle frame. Gyro fields are zero because this part has no gyro. Failed reads trigger reinitialization on the next interval.
 
 Hardware references: [K64P144M120SF5RM rev 2](https://www.pjrc.com/teensy/K64P144M120SF5RM.pdf), p. 250 (pins), §§12.2.11–12, 24.7, 25.5.1, 29.3.1 and 52.4.3 (gates, watchdog, reset clock, flash configuration, baud). The [board guide §11](https://media.distrelec.com/Web/Downloads/_t/ds/FRDM-K64F_eng_tds.pdf) calls the OpenSDA pins UART1; the MCU pin table maps PTB16/17 ALT3 to **UART0**. The firmware follows the pin table and sets the receive watermark to 1 explicitly (RM p. 1534; Renode starts at 0).

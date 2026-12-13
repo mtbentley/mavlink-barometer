@@ -11,6 +11,7 @@ import unicorn as uc
 from unicorn import arm_const as arm
 
 from k64_sensor_model import Sensor
+from verify_k64 import COMPONENT_ID, SYSTEM_ID
 
 
 S1, DATA = 0x4006A004, 0x4006A007
@@ -102,7 +103,7 @@ class Board:
 
 
 def reference(seq, msg):
-    encoder = common.MAVLink(None, srcSystem=42, srcComponent=191)
+    encoder = common.MAVLink(None, srcSystem=SYSTEM_ID, srcComponent=COMPONENT_ID)
     encoder.seq = seq & 255
     return msg.pack(encoder)
 

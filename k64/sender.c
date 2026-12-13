@@ -2,6 +2,10 @@
 // rev 2.
 #include "messages.h"
 
+_Static_assert(SYSTEM_ID >= 1 && SYSTEM_ID <= 255, "SYSTEM_ID must be 1..255");
+_Static_assert(COMPONENT_ID >= 1 && COMPONENT_ID <= 255,
+               "COMPONENT_ID must be 1..255");
+
 #define REG8(a) (*(volatile uint8_t *)(a))
 #define REG16(a) (*(volatile uint16_t *)(a))
 #define REG32(a) (*(volatile uint32_t *)(a))
@@ -43,8 +47,8 @@ static void heartbeat(uint8_t *seq) {
   const m2_heartbeat msg = {
       .f_type = 18, .f_autopilot = 8, .f_system_status = 4};
   uint8_t frame[21];
-  transmit(frame,
-           m2_heartbeat_encode(frame, sizeof frame, (*seq)++, 42, 191, &msg));
+  transmit(frame, m2_heartbeat_encode(frame, sizeof frame, (*seq)++, SYSTEM_ID,
+                                      COMPONENT_ID, &msg));
 }
 
 #if ONBOARD
@@ -86,8 +90,8 @@ static void sensor_loop(void) {
         imu.f_zmag = mag[2];
         imu.f_temperature = 0;
         uint8_t frame[36];
-        transmit(frame, m2_scaled_imu_encode(frame, sizeof frame, seq++, 42,
-                                             191, &imu));
+        transmit(frame, m2_scaled_imu_encode(frame, sizeof frame, seq++,
+                                             SYSTEM_ID, COMPONENT_ID, &imu));
       }
     }
     uint32_t failed = milliseconds;
@@ -126,8 +130,9 @@ static void sample(const char *line, uint8_t *seq) {
       .f_press_abs = (float)pa / 100.0f,
       .f_temperature = negative ? -(int)temperature : (int)temperature};
   uint8_t frame[28];
-  transmit(frame, m2_scaled_pressure_encode(frame, sizeof frame, (*seq)++, 42,
-                                            191, &pressure));
+  transmit(frame,
+           m2_scaled_pressure_encode(frame, sizeof frame, (*seq)++, SYSTEM_ID,
+                                     COMPONENT_ID, &pressure));
 }
 
 #endif
