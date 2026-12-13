@@ -4,6 +4,7 @@ Run with MAVLINK20=1 MAVLINK_DIALECT=common. UDP probes use loopback only.
 Uses the imported pymavlink package and the matching directory of CLI scripts.
 """
 import argparse
+from collections import Counter
 from contextlib import closing
 import csv
 import io
@@ -27,11 +28,11 @@ from pymavlink.generator import mavgen
 link = mavutil.mavlink.MAVLink(None, srcSystem=42, srcComponent=1)
 
 
-def log(path, messages):
+def log(path, messages, interval_us=1000000):
     with path.open('wb') as f:
         for i, msg in enumerate(messages):
             link.seq = i % 256
-            f.write(struct.pack('>Q', 1700000000000000 + i * 1000000))
+            f.write(struct.pack('>Q', 1700000000000000 + i * interval_us))
             f.write(msg.pack(link))
 
 
@@ -89,6 +90,68 @@ def readers(root):
                 with closing(reader(str(path))) as r:
                     hit = r.recv_match(condition='SCALED_PRESSURE.press_abs > 1000')
                     print('first pressure condition match:', hit.get_type(), hit.get_seq())
+
+
+def caches(root):
+    path = root / 'cache.tlog'
+    heartbeat = link.heartbeat_encode(2, 3, 1, 0, 4)
+    param = link.param_value_encode(b'TEST_PARAM', 12.5, 9, 1, 0)
+    log(path, [heartbeat, param])
+    for selection in ('default', 'component only', 'explicit pair'):
+        with closing(mavutil.mavlogfile(str(path))) as reader:
+            beat = reader.recv_match()
+            if selection == 'explicit pair':
+                reader.target_system = beat.get_srcSystem()
+            if selection != 'default':
+                reader.target_component = beat.get_srcComponent()
+            value = reader.recv_match()
+            print(selection, 'target:', reader.target_system, reader.target_component,
+                  'parameter on wire/cached:', value.param_value, reader.param('TEST_PARAM'),
+                  'base mode on wire/cached:', beat.base_mode, reader.base_mode)
+
+    sensors = [link.distance_sensor_encode(1000, 10, 500, 100, 0, i, 0, 255) for i in (7, 200, 9)]
+    arrays = [link.debug_float_array_encode(10000, b'temp', i, [1] * 58) for i in (7, 513, 514)]
+    log(path, [heartbeat, *sensors, *arrays])
+    for factory in (mavutil.mavlogfile, mavutil.mavlink_connection):
+        with closing(factory(str(path))) as reader:
+            for stage in ('open', 'EOF'):
+                if stage == 'EOF':
+                    for _ in iter(reader.recv_match, None):
+                        pass
+                for name, field in [('DISTANCE_SENSOR', 'id'), ('DEBUG_FLOAT_ARRAY', 'array_id')]:
+                    entries = {k: getattr(v, field) for k, v in reader.messages.items()
+                               if k.startswith(name + '[')}
+                    print(type(reader).__name__, stage, 'cached key -> actual ID:', entries)
+
+
+def copy_links(root, run):
+    source = root / 'link0.tlog'
+    copied = root / 'copy.tlog'
+    samples = (link.scaled_pressure_encode(i * 10, 1013.25, 0, 2000) for i in range(100))
+    log(source, samples, interval_us=10000)
+    run('mavlogdump', source, '--quiet', '--output', copied)
+    # The timestamps include the link number in their two least significant bits.
+    # Compare the integers directly, without converting to seconds in the probe.
+    def records(path):
+        data = path.read_bytes()
+        pos = 0
+        while pos < len(data):
+            stamp, = struct.unpack_from('>Q', data, pos)
+            pos += 8
+            end = pos + 12 + data[pos + 1]  # unsigned v2 fixture, ordinary header
+            yield stamp, data[pos:end]
+            pos = end
+
+    deltas = Counter()
+    for (before, a), (after, b) in zip(records(source), records(copied), strict=True):
+        if a != b:
+            raise AssertionError('copied frame bytes differ')
+        deltas[after - before] += 1
+    print('copy timestamp deltas (us):', dict(deltas))
+    for path in (source, copied):
+        ids = Counter(t & 3 for t, _ in records(path))
+        filtered = run('mavlogdump', path, '--link', '0').stdout.count('SCALED_PRESSURE')
+        print(path.name, 'link counts:', dict(ids), 'CLI --link 0:', filtered)
 
 
 def helpers():
@@ -156,6 +219,7 @@ def tools(root, scripts):
         return sp.run([sys.executable, scripts / (name + '.py'), *args, path], capture_output=True,
                       text=True, check=check, timeout=15)
 
+    copy_links(root, run)
     path = root / 'sample.tlog'
     for wind_z in (0.0, float('nan')):
         wind = link.wind_cov_encode(1234, 1, 2, wind_z, 0.1, 0.1, 100, 1, 1)
@@ -270,6 +334,7 @@ if __name__ == '__main__':
         root = Path(tmp)
         wire_versions(root, args.c_receiver)
         readers(root)
+        caches(root)
         helpers()
         tools(root, args.tools)
         transport(root)

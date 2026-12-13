@@ -68,6 +68,19 @@ Unless noted, results below reproduced on both [pymavlink 2.4.50](https://pypi.o
 
 ## Log reading and recording
 
+### Copying a log changes which link delivered its packets
+
+**No matching report found.** `copy_links()` creates 100 consecutive `SCALED_PRESSURE` records at 10 ms intervals, starting at Unix microsecond 1700000000000000. All have link ID 0. It compares the original to the output of `mavlogdump.py --quiet --output copy.tlog link0.tlog`, then runs `mavlogdump.py --link 0` on each.
+
+| File | Link 0 | Link 3 | Records shown by `--link 0` |
+|---|---:|---:|---:|
+| Original | 100 | 0 | 100 |
+| Copy | 72 | 28 | 72 |
+
+All 100 MAVLink frames are byte-identical. The difference is in the eight-byte record prefixes: 28 are one microsecond smaller. For example, 1700000000140000 becomes 1700000000139999. The [reader](https://github.com/ArduPilot/pymavlink/blob/d49cee2f182ae3e95d263ca295bb7736501d08db/mavutil.py#L1470-L1482) converts integer microseconds to floating-point seconds and extracts a link ID from the original low two bits. The [exporter](https://github.com/ArduPilot/pymavlink/blob/d49cee2f182ae3e95d263ca295bb7736501d08db/tools/mavlogdump.py#L273-L283) multiplies back and truncates. This changes `00` to `11` on affected records. The incidence depends on timestamps; 28% is not a general loss rate.
+
+### Reader state and recording
+
 [`readers()`](verify_pymavlink.py) writes alternating `ATTITUDE` and `SCALED_PRESSURE` packets from one source. Sequence numbers start at zero and wrap normally. It compares the default indexed `.tlog` reader (`mavmmaplog`) with `mavlogfile` reading the same bytes sequentially. Each filter experiment opens a fresh reader.
 
 | Finding | Observation and control | Upstream status |
@@ -80,6 +93,18 @@ Unless noted, results below reproduced on both [pymavlink 2.4.50](https://pypi.o
 | Local send failure counted as success | A valid loopback send delivers 26 bytes. A send to port 0 returns normally with the same one-packet, 26-byte increment, despite `sendto` on that socket returning `EINVAL` directly. Also observed separately with `ENETUNREACH` in a loopback-only namespace. This concerns local submission, not guaranteed UDP delivery. | No match found; counters may measure attempts, but the caller gets no failure indication. |
 
 [Building the index](https://github.com/ArduPilot/pymavlink/blob/d49cee2f182ae3e95d263ca295bb7736501d08db/mavutil.py#L1593-L1606) reads the first packet of each type through the ordinary receive path. Rewinding the file does not undo those updates. The ordering problem is separate: [`skip_to_type`](https://github.com/ArduPilot/pymavlink/blob/d49cee2f182ae3e95d263ca295bb7736501d08db/mavutil.py#L1657-L1705) builds its list on the first filtered call. The [UDP override](https://github.com/ArduPilot/pymavlink/blob/d49cee2f182ae3e95d263ca295bb7736501d08db/mavutil.py#L1041-L1080) skips the base reader's logging and suppresses socket errors on write.
+
+### Cached values disagree with received messages
+
+`caches()` starts with a single source (system 42, component 1). The first two cases use the sequential reader, so they do not depend on fast indexing.
+
+| Finding | Observation and control | Upstream status |
+|---|---|---|
+| Parameter lookup depends on how the target was selected | After heartbeat discovery, set `target_component = 1`. A `PARAM_VALUE` for `TEST_PARAM` arrives with value 12.5, yet `param('TEST_PARAM')` returns `None`. Explicitly assigning `target_system = 42` before selecting component 1 returns 12.5. Both paths display target 42:1. The [discovery path](https://github.com/ArduPilot/pymavlink/blob/d49cee2f182ae3e95d263ca295bb7736501d08db/mavutil.py#L426-L432) sets `sysid` directly, bypassing the [parameter-key update](https://github.com/ArduPilot/pymavlink/blob/d49cee2f182ae3e95d263ca295bb7736501d08db/mavutil.py#L223-L248). | No exact match found. [#107](https://github.com/ArduPilot/pymavlink/issues/107) concerns multiple sources. |
+| Stale base mode | The decoded `HEARTBEAT.base_mode` is 1 but `reader.base_mode` is 0. This is the cached property, not a failure to decode the heartbeat. | Related: [#1022](https://github.com/ArduPilot/pymavlink/pull/1022) moved state updates per system; [its diff](https://github.com/ArduPilot/pymavlink/commit/fdca42a1d8a0127eba97c5816681d2beeee1dbcd) removed the heartbeat assignment. No exact report found. |
+| Phantom sensor instances | The indexed reader adds `DISTANCE_SENSOR[-56]` for unsigned ID 200. For `DEBUG_FLOAT_ARRAY` IDs 513 and 514 it adds keys 1 and 2. Those spurious keys point to the first instance (7) even after all records have been read. The correct keys also exist at EOF. The sequential reader has only correct keys. | The signed-byte case was [reported in review of #1290](https://github.com/ArduPilot/pymavlink/pull/1290#issuecomment-5802462717). No matching report found for loss of the high byte of a 16-bit ID. |
+
+The [indexer](https://github.com/ArduPilot/pymavlink/blob/d49cee2f182ae3e95d263ca295bb7736501d08db/mavutil.py#L1609-L1643) treats scalar instances as one signed byte regardless of XML type. Separately, at open it associates every initial key with the first message of that type: even `DISTANCE_SENSOR[9]` initially points at ID 7. Reading through ID 9 corrects that entry, but does not remove invented keys.
 
 ## Export and inspection tools
 
