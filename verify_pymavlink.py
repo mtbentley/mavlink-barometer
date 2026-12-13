@@ -214,6 +214,25 @@ def wire_versions(root, c_receiver):
             print(msg.get_type(), kind, 'v1 payload:', packet[1], 'accepted by:', accepted if parsers else 'not tested')
 
 
+def battery(**extensions):
+    return link.battery_status_encode(0, 0, 0, 2000, [4000] * 10, 100, 25, 100, 80, **extensions)
+
+
+def round_trips():
+    status = decoded(link.statustext_encode(6, b'original'))
+    status.text = 'updated'
+    status.severity = 4
+    replacement = link.statustext_encode(status.severity, status.text.encode('ascii'))
+    for msg in (status, replacement):
+        print('STATUSTEXT local/received:', msg.to_dict(), decoded(msg).to_dict())
+
+    for msg in (battery(), battery(voltages_ext=[0] * 4)):
+        received = decoded(msg)
+        print('battery extensions:', msg.voltages_ext, received.voltages_ext,
+              'equal message/dict/frame:', msg == received, msg.to_dict() == received.to_dict(),
+              msg.pack(link) == received.pack(link))
+
+
 def tools(root, scripts):
     def run(name, path, *args, check=True):
         return sp.run([sys.executable, scripts / (name + '.py'), *args, path], capture_output=True,
@@ -230,6 +249,12 @@ def tools(root, scripts):
             constants = []
             json.loads(text, parse_constant=constants.append)
             print(origin, 'wind_z', wind_z, 'non-JSON constants:', constants)
+    log(path, [battery()])
+    for sep in (',', ';'):
+        dump = run('mavlogdump', path, '--types', 'BATTERY_STATUS', '--format', 'csv', '--csv_sep', sep)
+        header, row = csv.reader(io.StringIO(dump.stdout), delimiter=sep)
+        print('battery CSV', sep, 'header/data columns:', len(header), len(row),
+              'battery_remaining at header index:', row[header.index('BATTERY_STATUS.battery_remaining')])
     for text in [b'pressure OK', b'pressure, OK']:
         log(path, [link.statustext_encode(6, text)])
         result = run('mavlogdump', path, '--types', 'STATUSTEXT', '--format', 'csv')
@@ -303,6 +328,26 @@ def transport(root):
                         print('same socket direct send:', error)
 
 
+def enum_descriptions(root):
+    xml, py = root / 'state.xml', root / 'state.py'
+    for description in ('Sensor says "OK".', 'Sensor says "OK"'):
+        xml.write_text(f'''<mavlink><enums><enum name="SENSOR_STATE">
+<entry value="0" name="SENSOR_STATE_OK"><description>{description}</description></entry>
+</enum></enums><messages><message id="42000" name="SAMPLE">
+<description>Example sensor reading.</description>
+<field type="uint8_t" name="state" enum="SENSOR_STATE">State</field>
+</message></messages></mavlink>''')
+        opts = mavgen.Opts(str(py), wire_protocol='2.0', language='Python3', validate=True)
+        if not mavgen.mavgen(opts, [str(xml)]):
+            raise RuntimeError('generation failed')
+        try:
+            module = runpy.run_path(str(py))
+        except SyntaxError as error:
+            print('enum import error:', description, error)
+        else:
+            print('enum imported:', module['enums']['SENSOR_STATE'][0].description)
+
+
 def arrays(root):
     xml, py = root / 'sensor.xml', root / 'sensor.py'
     for kind, value in [('uint16_t', 123), ('uint16_t[1]', [123]), ('uint16_t[2]', [123, 456]),
@@ -336,6 +381,8 @@ if __name__ == '__main__':
         readers(root)
         caches(root)
         helpers()
+        round_trips()
+        enum_descriptions(root)
         tools(root, args.tools)
         transport(root)
         arrays(root)
