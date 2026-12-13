@@ -1,6 +1,7 @@
 # MAVLink barometer
 
-**Demo only.** Built for a [programming challenge on Bluesky](https://bsky.app/profile/mightyapollo.bsky.social/post/3n4iosbvkv22j). Tested on localhost, not on a drone. Don’t use it for flight or production telemetry.
+> [!WARNING]
+> **Demo only.** This code has never been tested or used on a real vehicle. Do not use it for flight or production telemetry.
 
 ## NXP FRDM-K64F (bare metal, emulated)
 
@@ -28,7 +29,7 @@ Renode runs the Clang serial ELF with SysTick set to the assumed reset clock. Th
 
 ## Raspberry Pi sender (64-bit Linux, no libc)
 
-For the [vehicle-side challenge](https://bsky.app/profile/mightyapollo.bsky.social/post/3n4iywt5qtk2j). Build on Linux with Python 3, Clang, LLD and a local MAVLink XML checkout. Keep `common.xml`, `standard.xml` and `minimal.xml` together. Copy only `build/pi-sender` to the Pi.
+Build on Linux with Python 3, Clang, LLD and a local MAVLink XML checkout. Keep `common.xml`, `standard.xml` and `minimal.xml` together. Copy only `build/pi-sender` to the Pi.
 
 ```sh
 sh build_pi.sh path/to/common.xml
