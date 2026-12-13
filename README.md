@@ -12,7 +12,9 @@ sh build_pi.sh path/to/common.xml
 ./pi-sender 192.0.2.10 42 /sys/bus/iio/devices/iio:device0
 ```
 
-The Pi reads `in_pressure_input` (kPa) and `in_temp_input` (millidegrees Celsius) once per second. Both processed [Linux IIO attributes](https://github.com/torvalds/linux/blob/master/Documentation/ABI/testing/sysfs-bus-iio) must be readable. Invalid readings stop the sender. It sends an unsigned MAVLink 2 companion heartbeat and `SCALED_PRESSURE` (hPa, centidegrees, differential set to zero) to UDP 14550. Timestamps use Pi boot time. Component 191 must be free on that system. This is not an autopilot; it doesn't make QGC discover a standalone vehicle.
+The Pi reads `in_pressure_input` (kPa) and `in_temp_input` (millidegrees Celsius) once per second. Both processed [Linux IIO attributes](https://github.com/torvalds/linux/blob/master/Documentation/ABI/testing/sysfs-bus-iio) must be readable. Invalid readings stop the sender. It sends an unsigned MAVLink 2 companion heartbeat and `SCALED_PRESSURE` (hPa, centidegrees, differential set to zero) to UDP 14550. Timestamps use Pi boot time. This is not an autopilot; it doesn't make QGC discover a standalone vehicle.
+
+Use the vehicle's system ID and a unique component ID on that system (both 1–255). Append the component ID after the IIO directory or `-`, e.g. `./pi-sender 192.0.2.10 42 - 192`. It defaults to 191.
 
 The wire carries a message ID, not a schema. At build time the generator sorts base fields by descending element width (preserving ties) and derives `CRC_EXTRA` from the message name and ordered base field types, names and array lengths. Extensions stay in declaration order and don't change `CRC_EXTRA`. Their transmitted bytes still count toward the packet CRC. `test_wire_compatibility_across_dialects` demonstrates both cases with compiled encoders.
 
@@ -60,7 +62,7 @@ In another terminal, pipe samples into the publisher:
 printf '1000 1013.25 0 21.5\n1100 999.5 -0.25 -4.32\n' | python3 barometer.py publish 127.0.0.1
 ```
 
-Each line: milliseconds since boot, absolute hPa, differential hPa, °C. Invalid rows are skipped. UDP port 14550 by default; each datagram must contain complete frames.
+Each line: milliseconds since boot, absolute hPa, differential hPa, °C. Invalid rows are skipped. Set the publisher's source with `--system-id 42 --component-id 192` (defaults `1:191`). UDP port 14550 by default; each datagram must contain complete frames.
 
 ## QGroundControl forwarding
 
@@ -90,19 +92,21 @@ int main(void) {
 }
 ```
 
-Encode returns the byte count or zero for insufficient capacity. Decode accepts one complete unsigned frame: MAVLink 1 requires the exact base payload size; MAVLink 2 accepts trimmed payloads and later extensions. For mixed traffic, feed bytes to a zero-initialized `m2_stream`:
+Encode returns the byte count or zero for insufficient capacity or a zero source ID. Decode accepts one complete unsigned frame: MAVLink 1 requires the exact base payload size; MAVLink 2 accepts trimmed payloads and later extensions. For mixed traffic, feed bytes to a zero-initialized `m2_stream`:
 
 ```c
 m2_stream stream = {0};
-for (size_t i = 0; i < length; ++i) {
-    size_t n = m2_feed(&stream, bytes[i]);
+for (;;) {
+    int byte = getchar();
+    size_t n = m2_feed(&stream, byte);
+    if (byte == EOF && !n) break;
     if (n && m2_scaled_pressure_decode(&decoded, stream.frame, n)) {
         /* Use decoded.f_press_abs here. */
     }
 }
 ```
 
-Keep state across chunks of a continuous stream, but start fresh per QGC datagram to isolate truncation. `m2_feed` frames candidates; the decoder checks ID and CRC. Transport and sequence tracking are caller-owned. Use IEEE 754 floats and doubles.
+`m2_feed` returns CRC-checked unsigned frames from the generated dialect. It rescans after damage without splitting valid payloads. Keep state across continuous reads. An inflated length may delay recovery until the candidate fills; at EOF, a serial timeout or the end of a datagram, pass `-1` repeatedly until it returns zero. Consume each frame before the next call. Transport and sequence tracking are caller-owned. Use IEEE 754 floats and doubles.
 
 Tests (Python 3.11+ and a C99 compiler): `python3 -m unittest`.
 

@@ -138,18 +138,25 @@ static inline void m2_copy(void *dst, const void *src, size_t width, size_t byte
             ((unsigned char *)dst)[i+j] = ((const unsigned char *)src)[i+width-1-j];
 }
 
-static inline uint16_t m2_crc(const uint8_t *p, size_t n, uint8_t extra) {
+static inline uint16_t m2_accumulate(uint16_t crc, uint8_t byte) {
+    uint8_t x = crc ^ byte;
+    x ^= x << 4;
+    return (crc >> 8) ^ (x << 8) ^ (x << 3) ^ (x >> 4);
+}
+
+static inline uint16_t m2_crc_bytes(const uint8_t *p, size_t n) {
     uint16_t crc = 0xffff;
-    for (size_t i = 0; i <= n; ++i) {
-        uint8_t x = crc ^ (i == n ? extra : p[i]);
-        x ^= x << 4;
-        crc = (crc >> 8) ^ (x << 8) ^ (x << 3) ^ (x >> 4);
-    }
+    for (size_t i = 0; i < n; ++i) crc = m2_accumulate(crc, p[i]);
     return crc;
+}
+
+static inline uint16_t m2_crc(const uint8_t *p, size_t n, uint8_t extra) {
+    return m2_accumulate(m2_crc_bytes(p, n), extra);
 }
 
 static inline size_t m2_finish(uint8_t *out, size_t len, uint32_t id, uint8_t extra,
                                uint8_t seq, uint8_t sys, uint8_t comp) {
+    if (!sys || !comp) return 0;
     while (len > 1 && !out[9 + len]) --len;
     const uint8_t header[] = {0xfd, (uint8_t)len, 0, 0, seq, sys, comp,
                               (uint8_t)id, (uint8_t)(id >> 8), (uint8_t)(id >> 16)};
@@ -169,23 +176,6 @@ static inline uint32_t m2_id(const uint8_t *in) {
     return in[7] | (uint32_t)in[8] << 8 | (uint32_t)in[9] << 16;
 }
 
-/* Feed one byte at a time. Decode a completed candidate before the next byte. */
-typedef struct {
-    uint8_t frame[280];
-    size_t used;
-} m2_stream;
-
-static inline size_t m2_feed(m2_stream *s, uint8_t byte) {
-    if (!s->used && byte != 0xfd && byte != 0xfe) return 0;
-    s->frame[s->used++] = byte;
-    if (s->used < 3) return 0;
-    size_t n = m2_header(s->frame) + s->frame[1] + 2;
-    if (s->frame[0] == 0xfd && (s->frame[2] & 1)) n += 13;
-    if (s->used < n) return 0;
-    s->used = 0;
-    return n;
-}
-
 static inline bool m2_valid(const uint8_t *in, size_t n, uint32_t id, uint8_t extra,
                             uint8_t base_length) {
     if (n < 9 || (in[0] != 0xfd && in[0] != 0xfe) || !in[1]) return false;
@@ -194,6 +184,68 @@ static inline bool m2_valid(const uint8_t *in, size_t n, uint32_t id, uint8_t ex
     if (m2_id(in) != id) return false;
     uint16_t crc = m2_crc(in + 1, n - 3, extra);
     return in[n-2] == (uint8_t)crc && in[n-1] == (crc >> 8);
+}
+'''
+
+
+STREAM = '''
+/* Recognized frames are checked against this dialect. An unknown message
+ * can only be skipped, never decoded. Rewind one reflected CRC byte: any
+ * possible CRC_EXTRA changes only the low byte before those eight shifts. */
+static inline bool m2_opaque_frame(const uint8_t *p, size_t n) {
+    uint16_t state = p[n-2] | (uint16_t)p[n-1] << 8;
+    for (unsigned i = 0; i < 8; ++i) {
+        unsigned bit = state >> 15;
+        state = ((state ^ (bit ? 0x8408 : 0)) << 1) | bit;
+    }
+    return (state >> 8) == (m2_crc_bytes(p + 1, n - 3) >> 8);
+}
+
+typedef struct {
+    uint8_t frame[280];
+    size_t used, consumed;
+} m2_stream;
+
+static inline void m2_discard(m2_stream *s, size_t n) {
+    s->used -= n;
+    for (size_t i = 0; i < s->used; ++i) s->frame[i] = s->frame[n+i];
+}
+
+/* Feed one octet, or -1 repeatedly at a packet boundary/EOF until empty.
+ * Only a complete, validated frame owns its payload (which may contain magic).
+ * On failure rescan the buffered suffix instead of losing the next header. */
+static inline size_t m2_feed(m2_stream *s, int byte) {
+    if (s->consumed) {
+        m2_discard(s, s->consumed);
+        s->consumed = 0;
+    }
+    if (byte >= 0) s->frame[s->used++] = (uint8_t)byte;
+    size_t pos = 0;
+    while (pos < s->used) {
+        const uint8_t *p = s->frame + pos;
+        size_t left = s->used - pos;
+        if (p[0] != 0xfd && p[0] != 0xfe) { ++pos; continue; }
+        if (left < 3) {
+            if (byte < 0) pos = s->used;
+            break;
+        }
+        size_t n = m2_header(p) + p[1] + 2;
+        uint8_t flags = p[0] == 0xfd ? p[2] : 0;
+        size_t total = n + ((flags & 1) ? 13 : 0);
+        if (left < total) {
+            if (byte >= 0) break;
+            ++pos;
+            continue;
+        }
+        int valid = flags ? -1 : m2_stream_check(p, n);
+        if (valid > 0) {
+            s->consumed = n;
+            break;
+        }
+        pos += valid < 0 && m2_opaque_frame(p, n) ? total : 1;
+    }
+    if (pos) m2_discard(s, pos);
+    return s->consumed;
 }
 '''
 
@@ -217,18 +269,20 @@ def codec(message, name, number, version):
         pos += f.size
     if all(f.version for f in base + extensions):
         pack.insert(0, '    (void)msg;')
-    return '\n'.join([
+    check = f'm2_valid(in, n, {number}, {extra}, {base_length})'
+    block = '\n'.join([
         'typedef struct {', *members, f'}} {tag};', '',
         f'static inline size_t {tag}_encode(uint8_t *out, size_t capacity,',
         f'        uint8_t seq, uint8_t sys, uint8_t comp, const {tag} *msg) {{',
         f'    if (capacity < {pos + 12}) return 0;', *pack,
         f'    return m2_finish(out, {pos}, {number}, {extra}, seq, sys, comp);', '}', '',
         f'static inline bool {tag}_decode({tag} *msg, const uint8_t *in, size_t n) {{',
-        f'    if (!m2_valid(in, n, {number}, {extra}, {base_length})) return false;',
+        f'    if (!{check}) return false;',
         f'    uint8_t data[{pos}] = {{0}};',
         '    size_t len = in[1];',
         '    m2_copy(data, in + m2_header(in), 1, len < sizeof data ? len : sizeof data);',
         *unpack, '    return true;', '}', ''])
+    return block, f'    case {number}: return {check};'
 
 
 def definitions(dialect, selected):
@@ -251,8 +305,14 @@ def definitions(dialect, selected):
 def generate(path, selected):
     dialect = Dialect(path)
     blocks = [PREAMBLE]
-    blocks.extend(codec(*item, dialect.version) for item in definitions(dialect, selected))
-    return '\n'.join([*blocks, '#endif\n'])
+    dispatch = ['static inline int m2_stream_check(const uint8_t *in, size_t n) {',
+                '    switch (m2_id(in)) {']
+    for item in definitions(dialect, selected):
+        block, case = codec(*item, dialect.version)
+        blocks.append(block)
+        dispatch.append(case)
+    dispatch.extend(['    default: return -1;', '    }', '}'])
+    return '\n'.join([*blocks, *dispatch, STREAM, '#endif\n'])
 
 
 def field_default(dialect, field, node):

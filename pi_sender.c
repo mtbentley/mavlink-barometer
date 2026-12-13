@@ -26,7 +26,7 @@ enum {
   SOCK_DGRAM = 2,
   CLOCK_BOOTTIME = 7,
   TIMER_ABSTIME = 1,
-  COMPONENT = 191
+  DEFAULT_COMPONENT = 191
 };
 
 static long syscall6(long nr, long a, long b, long c, long d, long e, long f) {
@@ -82,7 +82,8 @@ static bool send_frame(long sock, const struct address *dest,
                        sizeof *dest) == (long)n;
 }
 
-static int stream(long sock, const struct address *dest, uint8_t system) {
+static int stream(long sock, const struct address *dest, uint8_t system,
+                  uint8_t component) {
   char chunk[1024], line[8192];
   uint8_t frame[267], seq = 0;
   size_t used = 0;
@@ -96,7 +97,7 @@ static int stream(long sock, const struct address *dest, uint8_t system) {
         if (!used)
           continue;
         line[used] = 0;
-        size_t len = encode_line(line, frame, seq, system, COMPONENT);
+        size_t len = encode_line(line, frame, seq, system, component);
         if (!len)
           FAIL("invalid MAVLink record");
         if (!send_frame(sock, dest, frame, len))
@@ -132,8 +133,8 @@ static bool sample(long directory, const char *name, double *result) {
 }
 
 int run(long argc, const char **argv) {
-  if (argc != 4)
-    FAIL("usage: pi-sender GCS_IPV4 SYSTEM_ID IIO_DIRECTORY|-");
+  if (argc != 4 && argc != 5)
+    FAIL("usage: pi-sender GCS_IPV4 SYSTEM_ID IIO_DIRECTORY|- [COMPONENT_ID]");
   struct address dest = {.family = AF_INET, .port = {14550 >> 8, 14550 & 255}};
   const char *ip = argv[1], *id = argv[2];
   for (int i = 0; i < 4; i++)
@@ -142,11 +143,17 @@ int run(long argc, const char **argv) {
   uint8_t system;
   if (!octet(&id, &system, '\0') || !system)
     FAIL("system ID must be 1..255");
+  uint8_t component = DEFAULT_COMPONENT;
+  if (argc == 5) {
+    const char *value = argv[4];
+    if (!octet(&value, &component, '\0') || !component)
+      FAIL("component ID must be 1..255");
+  }
   long sock = call(SOCKET, AF_INET, SOCK_DGRAM, 0);
   if (sock < 0)
     FAIL("cannot open UDP socket");
   if (argv[3][0] == '-' && !argv[3][1])
-    return stream(sock, &dest, system);
+    return stream(sock, &dest, system, component);
   long directory = call(OPENAT, AT_FDCWD, (long)argv[3], 0);
   if (directory < 0)
     FAIL("cannot open IIO directory");
@@ -169,10 +176,10 @@ int run(long argc, const char **argv) {
         .f_press_abs = (float)(kpa * 10),
         .f_temperature = (int16_t)((milli + (milli < 0 ? -5 : 5)) / 10)};
     size_t n = m2_heartbeat_encode(frame, sizeof frame, seq++, system,
-                                   COMPONENT, &heartbeat);
+                                   component, &heartbeat);
     if (!send_frame(sock, &dest, frame, n))
       FAIL("heartbeat send failed");
-    n = m2_scaled_pressure_encode(frame, sizeof frame, seq++, system, COMPONENT,
+    n = m2_scaled_pressure_encode(frame, sizeof frame, seq++, system, component,
                                   &pressure);
     if (!send_frame(sock, &dest, frame, n))
       FAIL("pressure send failed");

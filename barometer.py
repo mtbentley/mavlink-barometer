@@ -38,21 +38,38 @@ class Sample:
         return 'unix' if self.imu_id is not None and self.timestamp_us >= 10**15 else 'boot'
 
 
-def checksum(body, extra=CRC_EXTRA):
-    # CRC-16/MCRF4XX over header (without magic), payload and CRC_EXTRA.
+def _crc(body):
     crc = 0xffff
-    for byte in body + bytes([extra]):
+    for byte in body:
         x = (crc ^ byte) & 0xff
         x ^= (x << 4) & 0xff
         crc = (crc >> 8) ^ (x << 8) ^ (x << 3) ^ (x >> 4)
-    return struct.pack('<H', crc)
+    return crc
 
 
-def encode(sequence, system_id, timestamp, absolute, differential, temperature):
+def checksum(body, extra=CRC_EXTRA):
+    # CRC-16/MCRF4XX over header (without magic), payload and CRC_EXTRA.
+    return struct.pack('<H', _crc(body + bytes([extra])))
+
+
+def _opaque_frame(body, trailer):
+    # Rewind the last CRC byte. An unknown CRC_EXTRA can only affect the
+    # low byte before these shifts. This is a framing hint, not acceptance.
+    state = int.from_bytes(trailer, 'little')
+    for _ in range(8):
+        bit = state >> 15
+        state = ((state ^ (0x8408 if bit else 0)) << 1) | bit
+    return state >> 8 == _crc(body) >> 8
+
+
+def encode(sequence, system_id, timestamp, absolute, differential, temperature,
+           *, component_id=ONBOARD_COMPUTER):
+    if not 1 <= system_id <= 255 or not 1 <= component_id <= 255:
+        raise ValueError('source IDs must be 1..255')
     payload = PRESSURE.pack(timestamp, absolute, differential, temperature)
     # MAVLink 2 trims trailing zeros but always retains the first byte.
     payload = payload.rstrip(b'\0') or b'\0'
-    body = bytes((len(payload), 0, 0, sequence, system_id, ONBOARD_COMPUTER,
+    body = bytes((len(payload), 0, 0, sequence, system_id, component_id,
                   29, 0, 0)) + payload
     return b'\xfd' + body + checksum(body)
 
@@ -61,6 +78,9 @@ def samples(datagram, *, qgc=False):
     offset = 0
     while offset + 8 <= len(datagram):
         start = offset
+        # A damaged length is not a boundary. Advance past the whole packet
+        # only after checking it; otherwise retry every subsequent marker.
+        offset += 1
         magic, size = datagram[start:start + 2]
         if magic == 0xfd:
             if start + 10 > len(datagram):
@@ -74,20 +94,23 @@ def samples(datagram, *, qgc=False):
             system, component, message = datagram[start + 3:start + 6]
             payload = start + 6
         else:
-            offset += 1
             continue
 
         end = payload + size
-        offset = end + 2 + (13 if flags & 1 else 0)
-        if offset > len(datagram):
-            return
-        if flags or not size or message not in EXTRAS:
+        after = end + 2 + (13 if flags & 1 else 0)
+        if not size or after > len(datagram):
             continue
-        if not qgc and message != 29:
+        body, trailer = datagram[start + 1:end], datagram[end:end + 2]
+        if flags or message not in EXTRAS:
+            if _opaque_frame(body, trailer):
+                offset = after
             continue
         if magic == 0xfe and size != BASE_LENGTHS[message]:
             continue
-        if checksum(datagram[start + 1:end], EXTRAS[message]) != datagram[end:offset]:
+        if checksum(body, EXTRAS[message]) != trailer:
+            continue
+        offset = after
+        if not qgc and message != 29:
             continue
         if message == 0:
             print(f'{system}:{component} HEARTBEAT', file=sys.stderr, flush=True)
@@ -105,7 +128,7 @@ def samples(datagram, *, qgc=False):
         yield Sample(system, component, PRESSURE_NAMES[message], ms * 1000, absolute, diff, temp)
 
 
-def publish(sock, system_id):
+def publish(sock, system_id, component_id):
     sequence = 0
     for number, line in enumerate(sys.stdin, 1):
         fields = line.split()
@@ -125,7 +148,8 @@ def publish(sock, system_id):
         except ValueError as error:
             print(f'Skipping line {number}: {error}', file=sys.stderr)
             continue
-        sock.send(encode(sequence, system_id, timestamp, *pressures, round(celsius * 100)))
+        sock.send(encode(sequence, system_id, timestamp, *pressures, round(celsius * 100),
+                         component_id=component_id))
         sequence = (sequence + 1) & 0xff
 
 
@@ -160,15 +184,16 @@ def main():
     parser.add_argument('host', help='destination for publish, local bind address for listen/qgc')
     parser.add_argument('--port', type=int, help='UDP port (qgc: 14445, otherwise: 14550)')
     parser.add_argument('--system-id', type=int, default=1)
+    parser.add_argument('--component-id', type=int, default=ONBOARD_COMPUTER)
     args = parser.parse_args()
-    if not 1 <= args.system_id <= 255:
-        parser.error('--system-id must be 1..255')
+    if not 1 <= args.system_id <= 255 or not 1 <= args.component_id <= 255:
+        parser.error('--system-id and --component-id must be 1..255')
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         port = args.port if args.port is not None else (14445 if args.mode == 'qgc' else 14550)
         address = (args.host, port)
         if args.mode == 'publish':
             sock.connect(address)
-            publish(sock, args.system_id)
+            publish(sock, args.system_id, args.component_id)
         else:
             sock.bind(address)
             listen(sock, qgc=args.mode == 'qgc')

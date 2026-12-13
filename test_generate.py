@@ -4,6 +4,7 @@ import subprocess
 import tempfile
 import unittest
 
+import barometer
 from generate import catalog, generate
 
 
@@ -38,6 +39,8 @@ int main(void) {
     };
     m2_scaled_pressure p = {.f_time_boot_ms=1000, .f_press_abs=1013.25f, .f_temperature=2150};
     assert(!m2_scaled_pressure_encode(frame, 10, 0, 1, 191, &p));
+    assert(!m2_scaled_pressure_encode(frame, sizeof frame, 0, 0, 191, &p));
+    assert(!m2_scaled_pressure_encode(frame, sizeof frame, 0, 1, 0, &p));
     size_t n = m2_scaled_pressure_encode(frame, sizeof frame, 0, 1, 191, &p);
     assert(n == sizeof reference && !memcmp(frame, reference, n));
     p.f_temperature_press_diff = -1;
@@ -107,6 +110,60 @@ class GeneratorTests(unittest.TestCase):
         subprocess.run([os.environ.get('CC', 'cc'), '-std=c99', '-Wall', '-Wextra',
                         '-Werror', '-pedantic', 'check.c', '-o', 'check'], cwd=self.root, check=True)
         subprocess.run([self.root / 'check'], check=True)
+
+    def test_stream_recovery(self):
+        # Compare the continuous C reader with the packet-bounded UDP reader.
+        (self.root / 'sensors.h').write_text(generate(self.dialect, {'SCALED_PRESSURE'}))
+        (self.root / 'read.c').write_text('''
+#include "sensors.h"
+#include <stdio.h>
+int main(void) {
+    m2_stream stream = {0};
+    for (;;) {
+        int byte = getchar();
+        size_t n = m2_feed(&stream, byte);
+        if (!n && byte == EOF) return 0;
+        if (n && fwrite(stream.frame, 1, n, stdout) != n) return 1;
+    }
+}
+''')
+        subprocess.run([os.environ.get('CC', 'cc'), '-std=c99', '-Wall', '-Wextra', '-Werror',
+                        'read.c', '-o', 'read'], cwd=self.root, check=True)
+        first = barometer.encode(1, 42, 123, 1000, 2, 2100)
+        second = barometer.encode(2, 42, 0xfefd, 999, 1, 2200)
+        body = bytes([14, 3, 42, 191, 29]) + first[10:-2]
+        v1 = b'\xfe' + body + barometer.checksum(body)
+
+        def check(wire, expected, times):
+            frames = subprocess.check_output([self.root / 'read'], input=wire, timeout=2)
+            self.assertEqual(frames, expected)
+            self.assertEqual([s.timestamp_us // 1000 for s in barometer.samples(wire)], times)
+
+        for damage in [
+                first[:1] + b'\x01' + first[2:],    # shorter
+                first[:1] + b'\x16' + first[2:],    # consumes the next header
+                first[:1] + b'\xff' + first[2:],    # still incomplete at EOF
+                first[:14] + first[15:],            # dropped payload byte
+                first[:16] + b'\x07' + first[16:],  # inserted byte
+                first[:-1], first[:7], v1[:-6],     # truncated frames
+                b'noise\xfe\xff\x01\xfd\x07\x00\x00junk',
+                first[:-1] + bytes([first[-1] ^ 1])]:
+            with self.subTest(damage=damage.hex()):
+                check(damage + second + v1, second + v1, [0xfefd, 123])
+
+        # Corrupt frame ends exactly after two good ones. Return both, in
+        # order, even if the second is already buffered when the first wins.
+        bad = first[:1] + bytes([14 + len(second) + len(v1)]) + first[2:]
+        check(bad + second + v1 + first, second + v1 + first, [0xfefd, 123, 123])
+
+        def wrap(msg, extra, payload, flags=0):
+            body = bytes([len(payload), flags, 0, 1, 42, 191, msg, 0, 0]) + payload
+            return b'\xfd' + body + barometer.checksum(body, extra) + bytes(13 if flags else 0)
+
+        # A full recognizable frame embedded in a valid payload is data.
+        extended = wrap(29, 115, first[10:-2] + second)
+        opaque = wrap(200, 240, second) + wrap(29, 115, second.ljust(255, b'\0'), 1)
+        check(extended + opaque + v1, extended + v1, [123, 123])
 
     def test_version_from_includes_and_overrides(self):
         # Both the standalone header and the Pi text catalog must encode the

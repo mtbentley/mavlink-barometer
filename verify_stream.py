@@ -138,6 +138,32 @@ def check_sentinels(sender, udp):
         raise AssertionError(attitude)
 
 
+def check_identity(root, udp):
+    from pymavlink.dialects.v20 import common
+
+    command = ['qemu-aarch64', root / 'pi-sender', '127.0.0.1']
+    decoder = common.MAVLink(None)
+
+    def receive(name, system, component, seq):
+        msg = decoder.decode(bytearray(udp.recv(512)))
+        if (msg.get_type(), msg.get_srcSystem(), msg.get_srcComponent(), msg.get_seq()) != (
+                name, system, component, seq):
+            raise AssertionError(msg.get_header())
+
+    sp.run([*command, '255', '-', '1'], input=b'PING\n', check=True, timeout=2)
+    receive('PING', 255, 1, 0)
+    (root / 'in_pressure_input').write_text('101.325\n')
+    (root / 'in_temp_input').write_text('21500\n')
+    with running([*command, '1', root, '255']):
+        receive('HEARTBEAT', 1, 255, 0)
+        receive('SCALED_PRESSURE', 1, 255, 1)
+    for invalid in ('', '0', '256', '-1', 'abc'):
+        for ids in [(invalid, '191'), ('42', invalid)]:
+            result = sp.run([*command, ids[0], '-', ids[1]], input=b'PING\n',
+                            capture_output=True, timeout=2)
+            if result.returncode != 1 or b'ID must be 1..255' not in result.stderr:
+                raise AssertionError((ids, result))
+
 def exercise(root):
     sp.run(['ip', 'link', 'set', 'lo', 'up'], check=True)
     command = ['qemu-aarch64', root / 'pi-sender', '127.0.0.1', '42', '-']
@@ -162,6 +188,7 @@ def exercise(root):
                 raise AssertionError('custom input failed')
             frame = udp.recv(512)
             (root / 'custom.frame').write_bytes(frame)
+        check_identity(root, udp)
         for bad in ['UNKNOWN', 'PING bogus=1', 'PING seq=1 seq=2', 'PING seq=-1',
                     'PING seq=4294967296', 'ENV_SAMPLE stamp=18446744073709551616',
                     'PING seq=NaN', 'HEARTBEAT mavlink_version=7', 'ENV_SAMPLE values=inf,0',
@@ -175,7 +202,7 @@ def exercise(root):
             raise AssertionError(f'invalid record transmitted: {udp.recv(512).hex()}')
         except BlockingIOError:
             pass
-    print('All 235 ARM-encoded frames matched official C; XML sentinels and invalid inputs passed.')
+    print('All 235 ARM-encoded frames matched official C; source IDs, XML sentinels and invalid inputs passed.')
 
 
 def main():

@@ -16,11 +16,24 @@ class TelemetryTests(unittest.TestCase):
         self.receiver.bind(('127.0.0.1', 0))
         self.receiver.settimeout(1)
 
-    def publish(self, samples):
+    def publish(self, samples, *options):
         port = self.receiver.getsockname()[1]
         return subprocess.run([sys.executable, barometer.__file__, 'publish', '127.0.0.1',
-                               '--port', str(port)], input=samples, text=True,
+                               '--port', str(port), *options], input=samples, text=True,
                               capture_output=True, check=True, timeout=5).stderr
+
+    def test_source_ids(self):
+        for system, component in [(255, 1), (1, 255)]:
+            self.publish('1000 1013.25 0 21.5\n', '--system-id', str(system),
+                         '--component-id', str(component))
+            [reading] = barometer.samples(self.receiver.recv(512))
+            self.assertEqual((reading.system, reading.component), (system, component))
+        for option in ('--system-id', '--component-id'):
+            for value in ('0', '256', '-1', 'bad'):
+                with self.subTest(option=option, value=value):
+                    with self.assertRaises(subprocess.CalledProcessError) as exc:
+                        self.publish('1000 1013.25 0 21.5\n', option, value)
+                    self.assertEqual(exc.exception.returncode, 2)
 
     def test_bad_samples_do_not_interrupt_stream(self):
         errors = self.publish('\n \t\n1 1000 0 -327.68\n2 1000 0 328\n3 1000 0 -327.69\n'
