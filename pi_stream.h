@@ -13,6 +13,7 @@ struct message {
   uint32_t id;
   uint8_t extra, size, count;
   const struct field *fields;
+  const uint8_t *defaults;
 };
 #include "pi_catalog.h"
 
@@ -93,6 +94,8 @@ static bool field_value(const char **text, const struct field *f,
       out[n++] = *p++;
     if (*p != '"')
       return false;
+    while (n < f->count)
+      out[n++] = 0;
     *text = p + 1;
     return true;
   }
@@ -104,7 +107,13 @@ static bool field_value(const char **text, const struct field *f,
     }
     if (f->kind == M2_REAL) {
       double d;
-      if (!decimal(text, &d))
+      const char *p = *text;
+      // NaN is a wire sentinel, never a valid IIO sensor reading.
+      if ((p[0] == 'N' || p[0] == 'n') && (p[1] == 'a' || p[1] == 'A') &&
+          (p[2] == 'N' || p[2] == 'n')) {
+        d = __builtin_nan("");
+        *text += 3;
+      } else if (!decimal(text, &d))
         return false;
       if (f->width == 4) {
         if (d > __FLT_MAX__ || d < -__FLT_MAX__)
@@ -132,12 +141,8 @@ static size_t encode_line(const char *line, uint8_t *frame, uint8_t seq,
     return 0;
   uint8_t *payload = frame + 10;
   for (unsigned i = 0; i < msg->size; ++i)
-    payload[i] = 0;
+    payload[i] = msg->defaults ? msg->defaults[i] : 0;
   uint8_t seen[32] = {0};
-  for (unsigned i = 0; i < msg->count; ++i) {
-    if (msg->fields[i].kind == M2_VERSION)
-      payload[msg->fields[i].offset] = 3;
-  }
   while (*line) {
     if (*line == ' ') {
       ++line;

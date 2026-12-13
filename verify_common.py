@@ -4,7 +4,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from generate import crc_extra, generate, layout, messages
+from generate import Dialect, crc_extra, generate, layout
 
 
 XML_REV = '8cd1fd9bf2d1d4cbe2e8a1db6e4f8062faef7212'
@@ -41,7 +41,7 @@ def check_message(message):
     # The protocol supplies this constant rather than accepting an arbitrary byte.
     for f in fields:
         if f.version:
-            yield f'        payload[offsetof(mavlink_{tag}_t, {f.name})] = 3;'
+            yield f'        payload[offsetof(mavlink_{tag}_t, {f.name})] = MAVLINK_VERSION;'
     yield f'''        mavlink_finalize_message(&msg, 42, 191, {macro}_MIN_LEN, {macro}_LEN, {macro}_CRC);
         size_t n = mavlink_msg_to_send_buffer(wire, &msg);
         mavlink_{tag}_t reference;
@@ -63,7 +63,7 @@ def main():
         xml = fetch(root, 'mavlink', XML_REV) / 'message_definitions/v1.0/common.xml'
         reference = fetch(root, 'c_library_v2', C_REV)
         (root / 'generated.h').write_text(generate(xml, set()))
-        definitions = list(messages(xml, set()))
+        definitions = Dialect(xml).messages
         if len(definitions) != 235:
             raise ValueError(f'expected 235 messages, found {len(definitions)}')
         with (root / 'verify.c').open('w') as out:

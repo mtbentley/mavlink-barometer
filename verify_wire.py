@@ -80,10 +80,12 @@ def verify(frames):
         crc = int.from_bytes(checksum(frame[1:-2], EXTRAS[msgid]), 'little')
         header = (0xfd, len(frame) - 12, 0, 0, i & 255, 42, 191, msgid, crc)
         if msgid == 29:
-            [(system, component, stamp, absolute, diff, temp)] = samples(frame)
-            if (system, component, diff) != (42, 191, 0) or not (math.isfinite(absolute) and absolute > 0):
+            [sample] = samples(frame)
+            if ((sample.system, sample.component, sample.differential) != (42, 191, 0) or
+                    not math.isfinite(sample.absolute) or sample.absolute <= 0):
                 raise AssertionError(f'invalid pressure reading at frame {i}')
-            expected = (*header, stamp, absolute, diff, temp, 0)
+            expected = (*header, sample.timestamp_us // 1000, sample.absolute,
+                        sample.differential, sample.temperature_cdeg, 0)
         else:
             expected = (*header, 18, 8, 0, 0, 4, 3)
         for name, row in [('tshark', lua), ('c_library_v2', c)]:

@@ -3,6 +3,7 @@ boot_ms absolute_hPa differential_hPa temperature_C. Use a dedicated UDP port.
 Each UDP datagram must contain complete frames. Invalid samples are skipped.
 """
 import argparse
+from dataclasses import dataclass
 import socket
 import struct
 import sys
@@ -12,7 +13,29 @@ PRESSURE = struct.Struct('<Iffh')
 CRC_EXTRA = 115
 EXTRAS = {0: 50, 29: CRC_EXTRA, 105: 93, 137: 195, 143: 131}
 HIGHRES = struct.Struct('<Q36xff4xfH')
+PRESSURE_NAMES = {29: 'SCALED_PRESSURE', 137: 'SCALED_PRESSURE2', 143: 'SCALED_PRESSURE3'}
+BASE_LENGTHS = {0: 9, 105: HIGHRES.size, **dict.fromkeys(PRESSURE_NAMES, PRESSURE.size)}
+ABS_UPDATED, DIFF_UPDATED, TEMP_UPDATED = 1 << 9, 1 << 10, 1 << 12
 ONBOARD_COMPUTER = 191
+
+
+@dataclass(frozen=True, slots=True)
+class Sample:
+    system: int
+    component: int
+    message: str
+    timestamp_us: int
+    absolute: float
+    differential: float
+    temperature_cdeg: float
+    imu_id: int | None = None
+    fields_updated: int | None = None
+
+    @property
+    def clock(self):
+        # HIGHRES_IMU uses magnitude, not a flag, to distinguish modern
+        # Unix timestamps from uptime. SCALED_PRESSURE* is always uptime.
+        return 'unix' if self.imu_id is not None and self.timestamp_us >= 10**15 else 'boot'
 
 
 def checksum(body, extra=CRC_EXTRA):
@@ -62,19 +85,24 @@ def samples(datagram, *, qgc=False):
             continue
         if not qgc and message != 29:
             continue
+        if magic == 0xfe and size != BASE_LENGTHS[message]:
+            continue
         if checksum(datagram[start + 1:end], EXTRAS[message]) != datagram[end:offset]:
             continue
         if message == 0:
             print(f'{system}:{component} HEARTBEAT', file=sys.stderr, flush=True)
             continue
         if message == 105:
-            data = datagram[payload:end].ljust(HIGHRES.size, b'\0')
-            us, absolute, diff, temp, updated = HIGHRES.unpack_from(data)
-            if updated & (1 << 9):
-                yield system, component, us // 1000, absolute, diff, temp * 100
+            data = datagram[payload:min(end, payload + HIGHRES.size)].ljust(HIGHRES.size, b'\0')
+            us, absolute, diff, temp, updated = HIGHRES.unpack(data)
+            if updated & ABS_UPDATED:
+                imu_id = datagram[payload + HIGHRES.size] if size > HIGHRES.size else 0
+                yield Sample(system, component, 'HIGHRES_IMU', us, absolute, diff,
+                             temp * 100, imu_id, updated)
             continue
         data = datagram[payload:min(end, payload + PRESSURE.size)]
-        yield system, component, *PRESSURE.unpack(data.ljust(PRESSURE.size, b'\0'))
+        ms, absolute, diff, temp = PRESSURE.unpack(data.ljust(PRESSURE.size, b'\0'))
+        yield Sample(system, component, PRESSURE_NAMES[message], ms * 1000, absolute, diff, temp)
 
 
 def publish(sock, system_id):
@@ -101,11 +129,29 @@ def publish(sock, system_id):
         sequence = (sequence + 1) & 0xff
 
 
+def format_sample(sample, *, qgc=False):
+    source = f'{sample.system}:{sample.component}'
+    updated = sample.fields_updated
+    if updated is not None:
+        source += (f' {sample.message} id={sample.imu_id} {sample.clock}={sample.timestamp_us} us'
+                   f' updated=0x{updated:04x}')
+    else:
+        if qgc:
+            source += f' {sample.message} boot='
+        else:
+            source += ' '
+        source += f'{sample.timestamp_us // 1000} ms'
+    diff = (f'{sample.differential:.2f} hPa' if updated is None or updated & DIFF_UPDATED
+            else 'unchanged')
+    temp = (f'{sample.temperature_cdeg / 100:.2f} C' if updated is None or updated & TEMP_UPDATED
+            else 'unchanged')
+    return f'{source}  abs={sample.absolute:.2f} hPa  diff={diff}  temp={temp}'
+
+
 def listen(sock, *, qgc=False):
     while True:
-        for system, component, ms, absolute, differential, temp in samples(sock.recv(65535), qgc=qgc):
-            print(f'{system}:{component} {ms} ms  abs={absolute:.2f} hPa  '
-                  f'diff={differential:.2f} hPa  temp={temp / 100:.2f} C', flush=True)
+        for sample in samples(sock.recv(65535), qgc=qgc):
+            print(format_sample(sample, qgc=qgc), flush=True)
 
 
 def main():

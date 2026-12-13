@@ -1,4 +1,5 @@
 """Compare the no-libc sender's stdin mode with official C encoders on loopback."""
+import math
 import os
 from pathlib import Path
 import socket
@@ -6,7 +7,7 @@ import subprocess as sp
 import sys
 import tempfile
 
-from generate import messages
+from generate import Dialect
 from verify_common import C_REV, XML_REV, fetch
 from verify_qgc import running
 
@@ -31,7 +32,7 @@ def fixtures(xml, root, reference):
 int main(void) {
     mavlink_message_t msg;
     uint8_t bytes[MAVLINK_MAX_PACKET_LEN];''', file=out)
-        for msg in messages(xml, set()):
+        for msg in Dialect(xml).messages:
             name = msg.attrib['name']
             tag = name.lower()
             tokens = [name]
@@ -113,6 +114,30 @@ def check_custom(frame, parsers):
         raise AssertionError('incompatible base field accepted')
 
 
+def check_sentinels(sender, udp):
+    from pymavlink.dialects.v20 import common
+
+    decoder = common.MAVLink(None)
+
+    def send(line):
+        print(line, file=sender.stdin, flush=True)
+        return decoder.decode(bytearray(udp.recv(512)))
+
+    battery = send('BATTERY_STATUS id=3 current_battery=0')
+    if (battery.id, battery.temperature, battery.current_battery, battery.battery_remaining,
+            list(battery.voltages)) != (3, 32767, 0, -1, [65535] * 10):
+        raise AssertionError(battery)
+    command = send('COMMAND_LONG param1=0 param2=NaN')
+    if command.param1 != 0 or not all(math.isnan(getattr(command, f'param{i}')) for i in range(2, 8)):
+        raise AssertionError(command)
+    integer = send('COMMAND_INT')
+    if (integer.x, integer.y) != (2147483647, 2147483647) or not math.isnan(integer.z):
+        raise AssertionError(integer)
+    attitude = send('ATTITUDE_QUATERNION_COV')
+    if not math.isnan(attitude.covariance[0]) or any(attitude.covariance[1:]):
+        raise AssertionError(attitude)
+
+
 def exercise(root):
     sp.run(['ip', 'link', 'set', 'lo', 'up'], check=True)
     command = ['qemu-aarch64', root / 'pi-sender', '127.0.0.1', '42', '-']
@@ -127,6 +152,9 @@ def exercise(root):
                 actual = udp.recv(512).hex()
                 if actual != wire:
                     raise AssertionError((line.split()[0], actual, wire))
+            check_sentinels(sender, udp)
+            print('ENV_SAMPLE values=nan,0', file=sender.stdin, flush=True)
+            (root / 'nan.frame').write_bytes(udp.recv(512))
             # Push a final unterminated record past the sender's read buffer.
             sender.stdin.write(RECORD.decode().replace(' ', ' ' * 1200, 1))
             sender.stdin.close()
@@ -136,7 +164,9 @@ def exercise(root):
             (root / 'custom.frame').write_bytes(frame)
         for bad in ['UNKNOWN', 'PING bogus=1', 'PING seq=1 seq=2', 'PING seq=-1',
                     'PING seq=4294967296', 'ENV_SAMPLE stamp=18446744073709551616',
-                    'ENV_SAMPLE values=1', 'ENV_SAMPLE label="0123456789x"', 'X' * 8192]:
+                    'PING seq=NaN', 'HEARTBEAT mavlink_version=7', 'ENV_SAMPLE values=inf,0',
+                    'ENV_SAMPLE values=NaNx,0', 'ENV_SAMPLE values=1',
+                    'ENV_SAMPLE label="0123456789x"', 'X' * 8192]:
             result = sp.run(command, input=bad, text=True, capture_output=True, timeout=2)
             if result.returncode != 1:
                 raise AssertionError(f'invalid record not rejected: {bad[:80]}')
@@ -145,7 +175,7 @@ def exercise(root):
             raise AssertionError(f'invalid record transmitted: {udp.recv(512).hex()}')
         except BlockingIOError:
             pass
-    print('All 235 ARM-encoded frames matched official C; invalid inputs rejected.')
+    print('All 235 ARM-encoded frames matched official C; XML sentinels and invalid inputs passed.')
 
 
 def main():
@@ -162,6 +192,9 @@ def main():
                 root], cwd=HERE, check=True)
         parsers = tuple(receivers(root))
         check_custom((root / 'custom.frame').read_bytes(), parsers)
+        nan = parsers[0].MAVLink(None).decode(bytearray((root / 'nan.frame').read_bytes()))
+        if not math.isnan(nan.values[0]) or nan.values[1] != 0:
+            raise AssertionError(nan)
         print('Custom message decoded by matching pymavlink; incompatible definition rejected by CRC.')
 
 

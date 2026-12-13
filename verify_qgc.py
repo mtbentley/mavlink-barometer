@@ -27,10 +27,10 @@ FRAMES = [
                   '00c07a4400000040000000000000b841001612d7'),
 ]
 EXPECTED = [
-    '42:1 1234 ms  abs=1013.25 hPa  diff=0.00 hPa  temp=21.50 C',
-    '42:1 1235 ms  abs=998.50 hPa  diff=0.00 hPa  temp=-4.50 C',
-    '42:1 1236 ms  abs=1001.00 hPa  diff=1.00 hPa  temp=25.00 C',
-    '42:1 1237 ms  abs=1003.00 hPa  diff=2.00 hPa  temp=23.00 C',
+    '42:1 SCALED_PRESSURE boot=1234 ms  abs=1013.25 hPa  diff=0.00 hPa  temp=21.50 C',
+    '42:1 SCALED_PRESSURE2 boot=1235 ms  abs=998.50 hPa  diff=0.00 hPa  temp=-4.50 C',
+    '42:1 SCALED_PRESSURE3 boot=1236 ms  abs=1001.00 hPa  diff=1.00 hPa  temp=25.00 C',
+    '42:1 HIGHRES_IMU id=0 boot=1237000 us updated=0x1600  abs=1003.00 hPa  diff=2.00 hPa  temp=23.00 C',
 ]
 
 
@@ -109,7 +109,7 @@ def check_pi(executable, listener, env, screenshot):
         if not select.select([listener.stdout], [], [], 3)[0]:
             raise TimeoutError('Missing Pi pressure sample')
         output = listener.stdout.readline().decode().strip()
-        if not (output.startswith('42:191 ') and
+        if not (output.startswith('42:191 SCALED_PRESSURE boot=') and
                 output.endswith(' ms  abs=1013.25 hPa  diff=0.00 hPa  temp=-4.32 C')):
             raise AssertionError(output)
         print('AArch64 via QGC:', output, flush=True)

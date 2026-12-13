@@ -26,7 +26,7 @@ printf '%s\n' 'NAMED_VALUE_FLOAT time_boot_ms=1000 name="humidity" value=48.5' \
   | ./pi-sender 127.0.0.1 42 -
 ```
 
-Use case-sensitive XML names, space-separated `field=value` assignments, raw XML units, decimal numbers without exponents, comma-separated fixed-length numeric arrays, and double-quoted character fields (no escapes). Omitted fields are zero; the heartbeat version byte is automatic. Invalid input stops the sender. Lines are limited to 8191 bytes. The producer controls timing and heartbeats in this mode. This is an encoder, not a command executor or acknowledgement service.
+Use case-sensitive XML names, space-separated `field=value` assignments, raw XML units, decimal numbers without exponents, comma-separated fixed-length numeric arrays, and double-quoted character fields (no escapes). Float fields also accept `NaN`. Omitted fields use the XML `invalid` marker when declared, otherwise zero. Supply explicit values for any command-specific defaults. The heartbeat version comes from the dialect or its includes. Invalid input stops the sender. Lines are limited to 8191 bytes. The producer controls timing and heartbeats in this mode. This is an encoder, not a command executor or acknowledgement service.
 
 ### Integration tests
 
@@ -66,7 +66,7 @@ Each line: milliseconds since boot, absolute hPa, differential hPa, °C. Invalid
 
 Enable MAVLink forwarding in QGroundControl, set the destination to `127.0.0.1:14445`, and restart QGC. On the same machine run `python3 barometer.py qgc 127.0.0.1`. Use `--port` if you chose a different forwarding port. Leave QGC’s vehicle port (usually 14550) alone.
 
-This passive listener reports forwarded heartbeats on stderr and pressure on stdout (`SCALED_PRESSURE`, `SCALED_PRESSURE2/3`, or `HIGHRES_IMU` with updated absolute pressure). A heartbeat alone contains no readings. Check QGC’s MAVLink Inspector for which messages the source sends.
+This passive listener reports forwarded heartbeats on stderr and pressure on stdout. It distinguishes `SCALED_PRESSURE`, `SCALED_PRESSURE2/3` and `HIGHRES_IMU` with updated absolute pressure. IMU readings include the zero-based sensor ID and update mask; unchanged fields are labeled instead of repeated. IMU timestamps at or above 10¹⁵ µs are inferred to be Unix time, otherwise uptime. A heartbeat alone contains no readings.
 
 **Live test (Linux):** `python3 verify_qgc.py` launches real QGroundControl 4.4.5 under Xvfb with a temporary profile and isolated loopback network. It sends synthetic MAVLink 1/2 traffic through QGC and checks both receivers. Requires Python 3.11+, Git (fetches pinned XML), a C99 compiler, `QGroundControl`, `Xvfb`, `ip`, and `unshare` with unprivileged user/network namespaces enabled. Set `TMPDIR` to an executable filesystem if `/tmp` is mounted `noexec`.
 
@@ -90,7 +90,7 @@ int main(void) {
 }
 ```
 
-Encode returns the byte count or zero for insufficient capacity. Decode accepts one complete unsigned MAVLink 1 or 2 frame. For mixed traffic, feed bytes to a zero-initialized `m2_stream`:
+Encode returns the byte count or zero for insufficient capacity. Decode accepts one complete unsigned frame: MAVLink 1 requires the exact base payload size; MAVLink 2 accepts trimmed payloads and later extensions. For mixed traffic, feed bytes to a zero-initialized `m2_stream`:
 
 ```c
 m2_stream stream = {0};

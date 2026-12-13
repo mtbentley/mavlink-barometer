@@ -34,11 +34,12 @@ def check_packet(frame, number):
                 frame[-2:] != checksum(frame[1:-2], 50)):
             raise AssertionError(f'invalid heartbeat: {frame.hex()}')
         return None
-    [(_, _, ms, pressure, differential, temperature)] = samples(frame)
+    [sample] = samples(frame)
     # Linux DPS310 reports integer Pa, unlike the floating-point bare-metal driver.
-    if abs(pressure - 929.46) > 0.02 or temperature != 2474 or differential != 0:
-        raise AssertionError((ms, pressure, differential, temperature))
-    return ms
+    if (abs(sample.absolute - 929.46) > 0.02 or sample.temperature_cdeg != 2474 or
+            sample.differential != 0):
+        raise AssertionError(sample)
+    return sample.timestamp_us // 1000
 
 
 def capture(work, pairs, output):

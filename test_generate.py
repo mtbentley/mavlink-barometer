@@ -4,7 +4,7 @@ import subprocess
 import tempfile
 import unittest
 
-from generate import generate
+from generate import catalog, generate
 
 
 PRESSURE = '''<mavlink><messages>
@@ -73,6 +73,22 @@ int main(void) {
         assert(m2_feed(&stream, v1[i]) == (i+1 == sizeof v1 ? sizeof v1 : 0));
     assert(m2_scaled_pressure_decode(&p, stream.frame, sizeof v1));
     assert(p.f_temperature == 2150 && p.f_press_abs == 1013.25f);
+    for (unsigned len = 1; len <= 16; ++len) {
+        uint8_t candidate[24] = {0xfe,len,7,1,191,29};
+        crc = m2_crc(candidate+1, 5+len, 115);
+        candidate[6+len] = crc;
+        candidate[7+len] = crc >> 8;
+        assert(m2_scaled_pressure_decode(&p, candidate, 8+len) == (len == 14));
+    }
+    /* A v2 receiver must still accept untrimmed zeros and future extensions. */
+    uint8_t v2[30] = {0xfd,18,0,0,7,1,191,29};
+    memcpy(v2+10, reference+10, 14);
+    v2[26] = 9;
+    crc = m2_crc(v2+1, 27, 115);
+    v2[28] = crc;
+    v2[29] = crc >> 8;
+    assert(m2_scaled_pressure_decode(&p, v2, sizeof v2));
+    assert(p.f_temperature == 2150 && p.f_temperature_press_diff == 0);
     return 0;
 }
 '''
@@ -91,6 +107,45 @@ class GeneratorTests(unittest.TestCase):
         subprocess.run([os.environ.get('CC', 'cc'), '-std=c99', '-Wall', '-Wextra',
                         '-Werror', '-pedantic', 'check.c', '-o', 'check'], cwd=self.root, check=True)
         subprocess.run([self.root / 'check'], check=True)
+
+    def test_version_from_includes_and_overrides(self):
+        # Both the standalone header and the Pi text catalog must encode the
+        # dialect byte, even if the caller tries to supply a different value.
+        base = self.root / 'base.xml'
+        base.write_text('''<mavlink><version>6</version><messages>
+          <message id="11" name="STATUS">
+            <field type="uint8_t_mavlink_version" name="version"/>
+          </message></messages></mavlink>''')
+        (self.root / 'middle.xml').write_text('<mavlink><include>base.xml</include></mavlink>')
+        (self.root / 'check.c').write_text('''
+#include "pi_stream.h"
+#include <assert.h>
+#include <string.h>
+int main(void) {
+    m2_status status = {.f_version = 99};
+    uint8_t a[267], b[267];
+    size_t n = m2_status_encode(a, sizeof a, 0, 1, 191, &status);
+    assert(n == 13 && a[0] == 0xfd && a[10] == EXPECTED);
+    assert(encode_line("STATUS", b, 0, 1, 191) == n);
+    assert(!memcmp(a, b, n));
+    assert(!encode_line("STATUS version=99", b, 0, 1, 191));
+}
+''')
+        for override, expected in [('', 6), ('<version>7</version>', 7),
+                                   ('<version>0</version>', 0)]:
+            with self.subTest(version=expected):
+                self.dialect.write_text(f'<mavlink><include>middle.xml</include>{override}</mavlink>')
+                (self.root / 'pi_messages.h').write_text(generate(self.dialect, {'STATUS'}))
+                (self.root / 'pi_catalog.h').write_text(catalog(self.dialect, {'STATUS'}))
+                subprocess.run([os.environ.get('CC', 'cc'), '-std=c99', '-Wall', '-Wextra',
+                                '-Werror', '-I.', '-I', Path(__file__).resolve().parent,
+                                f'-DEXPECTED={expected}', 'check.c', '-o', 'check'],
+                               cwd=self.root, check=True)
+                subprocess.run([self.root / 'check'], check=True)
+        for bad in (-1, 256):
+            self.dialect.write_text(f'<mavlink><include>base.xml</include><version>{bad}</version></mavlink>')
+            with self.assertRaisesRegex(ValueError, 'version'):
+                generate(self.dialect, set())
 
     def test_wire_compatibility_across_dialects(self):
         # Same numeric values and ID. Only the XML definition changes.
